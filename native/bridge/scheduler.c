@@ -25,7 +25,7 @@ typedef struct {
     int detached;
 } Affinity;
 typedef struct {
-    char id[LABEL],account[LABEL],selection[LABEL],reason[64];
+    char id[LABEL],account[LABEL],selection[LABEL],reason[64],replay_binding[LABEL];
     time_t expires;
     int session_slot;
     uint64_t generation;
@@ -147,6 +147,9 @@ static int bind_session(const SessionKey *key,const char *account,time_t now,int
 static int boolean_default(J *config,const char *name,int fallback) {
     J *value=get(config,name);return value?json_object_get_int(value):fallback;
 }
+static void clear_preparations(void);
+static void advance_preparations(time_t now,time_t wall);
+
 static int sorted_objects(J *list,int require_binding) {
     if(!list||json_object_get_type(list)!=5||length(list)>MAX_ACCOUNTS)return 0;
     for(size_t i=0;i<length(list);i++) {
@@ -170,6 +173,7 @@ void cwr_scheduler_clear(void) {
     memset(sessions,0,sizeof(sessions));memset(active,0,sizeof(active));memset(pending,0,sizeof(pending));
     memset(history,0,sizeof(history));
     memset(observed_projects,0,sizeof(observed_projects));
+    clear_preparations();
     pthread_mutex_unlock(&lock);
 }
 J *cwr_scheduler_replace(J *input) {
@@ -177,6 +181,12 @@ J *cwr_scheduler_replace(J *input) {
     int cap=json_object_get_int(get(config,"max_inflight")),ttl=json_object_get_int(get(config,"session_ttl_seconds"));
     const char *rebind=text(get(config,"rebind_on"));
     if(!config||json_object_get_type(config)!=4||!sorted_objects(accounts,0)||!sorted_objects(identities,1)||!sorted_strings(get(input,"blocked"))||!sorted_strings(get(input,"exhausted"))||!projects||json_object_get_type(projects)!=5||length(projects)>128||cap<1||cap>128||ttl<1||ttl>86400||(rebind&&strcmp(rebind,"quota")&&strcmp(rebind,"any")))return NULL;
+    J *early=get(config,"early_switch_percent"),*standby=get(config,"standby_query_percent");
+    if(early || standby) {
+        if(json_object_get_type(early)!=3 || json_object_get_type(standby)!=3 ||
+           json_object_get_int64(early)<0 || json_object_get_int64(early)>json_object_get_int64(standby) ||
+           json_object_get_int64(standby)>100)return NULL;
+    }
     for(size_t i=0;i<length(accounts);i++)if(json_object_get_type(get(json_object_array_get_idx(accounts,i),"valid_until"))!=3)return NULL;
     for(size_t i=0;i<length(identities);i++)if(!text(get(json_object_array_get_idx(identities,i),"status")))return NULL;
     for(size_t i=0;i<length(projects);i++) {
@@ -189,6 +199,7 @@ J *cwr_scheduler_replace(J *input) {
     json_object_put(snapshot);snapshot=json_object_get(input);deadline=monotonic()+10;
     time_t now=monotonic();
     for(unsigned i=0;i<SLOTS;i++)if(sessions[i].expires>now&&sessions[i].account[0]&&invalid_binding(&sessions[i]))detach(&sessions[i],now,0);
+    advance_preparations(now,time(NULL));
     pthread_mutex_unlock(&lock);return reply(json_object_new_object());
 }
 
@@ -311,9 +322,127 @@ static int compare_candidate(const void *left,const void *right) {
 static int indexed_candidate(CandidateIndex *map,size_t count,const char *id) {
     CandidateIndex key={.id=id};CandidateIndex *found=bsearch(&key,map,count,sizeof(*map),compare_candidate);return found?found->index:-1;
 }
-static int choose_new(J *candidates,J *preference,const Affinity *own,time_t now,time_t wall) {
-    int best=-1,best_priority=0,best_group=-1,best_fresh=-1;
-    int64_t best_deadline=INT64_MAX;unsigned best_load=~0u;
+typedef struct {
+    int priority,group,fresh;
+    int64_t urgency;
+    unsigned load,order;
+} CandidateRank;
+
+static int compare_rank(const CandidateRank *a,const CandidateRank *b) {
+    if(a->priority!=b->priority)return a->priority>b->priority?-1:1;
+    if(a->group!=b->group)return a->group>b->group?-1:1;
+    if(a->fresh!=b->fresh)return a->fresh>b->fresh?-1:1;
+    if(a->urgency!=b->urgency)return a->urgency<b->urgency?-1:1;
+    if(a->load!=b->load)return a->load<b->load?-1:1;
+    return (a->order>b->order)-(a->order<b->order);
+}
+typedef struct { CandidateRank rank; J *identity; } StandbyCandidate;
+
+static int compare_standby(const void *left,const void *right) {
+    const StandbyCandidate *a=left,*b=right;
+    return compare_rank(&a->rank,&b->rank);
+}
+static double five_hour_remaining(J *state,time_t wall) {
+    J *value=get(state,"five_hour_remaining");
+    if(!value || json_object_get_int64(get(state,"five_hour_valid_until"))<=wall)return -1;
+    int type=json_object_get_type(value);
+    if(type!=2 && type!=3)return -1;
+    double remaining=json_object_get_double(value);
+    return remaining>=0 && remaining<=100?remaining:-1;
+}
+
+// Short-lived lists contain only identities (including credential binding)
+// from a host selection. Advancing a list needs no further user traffic.
+#define PREPARATIONS 64
+typedef struct {
+    J *source;
+    char scope[LABEL],project[LABEL],model[LABEL];
+    StandbyCandidate *candidates;
+    size_t count;
+} Preparation;
+static Preparation preparations[PREPARATIONS];
+static size_t prepared_candidates;
+static struct {char account[LABEL],binding[LABEL];time_t until;} sent_probes[1024];
+
+static void clear_preparation(Preparation *plan) {
+    for(size_t i=0;i<plan->count;i++)json_object_put(plan->candidates[i].identity);
+    prepared_candidates-=plan->count;
+    free(plan->candidates);
+    json_object_put(plan->source);
+    memset(plan,0,sizeof(*plan));
+}
+static void clear_preparations(void) {
+    for(unsigned i=0;i<PREPARATIONS;i++)clear_preparation(&preparations[i]);
+    memset(sent_probes,0,sizeof(sent_probes));
+}
+static J *current_identity(J *saved) {
+    const char *id=text(get(saved,"id"));
+    J *state=identity(id);
+    const char *binding=text(get(state,"binding")),*status=text(get(state,"status"));
+    if(!binding || strcmp(binding,text(get(saved,"binding"))) || !status || strcmp(status,"available") || held(id) || forbidden(id))return NULL;
+    return state;
+}
+static void advance_preparation(Preparation *plan,time_t now,time_t wall) {
+    J *config=get(snapshot,"config");
+    int threshold=json_object_get_int(get(config,"early_switch_percent"));
+    J *source=current_identity(plan->source);
+    double remaining=five_hour_remaining(source,wall);
+    if(!json_object_get_int(get(config,"enabled")) || !threshold || remaining<=0 ||
+       remaining>json_object_get_int(get(config,"standby_query_percent"))) {
+        clear_preparation(plan);return;
+    }
+    J *next=NULL;
+    int waiting=0;
+    for(size_t i=0;i<plan->count;i++) {
+        J *state=current_identity(plan->candidates[i].identity);
+        if(!state)continue;
+        double spare=five_hour_remaining(state,wall);
+        if(spare>threshold){clear_preparation(plan);return;}
+        if(json_object_get_int(get(state,"standby_pending")))return;
+        if(spare<0) {
+            if(json_object_get_int64(get(state,"standby_retry_at"))>wall)waiting=1;
+            else if(!next)next=state;
+        }
+    }
+    if(!next){if(!waiting)clear_preparation(plan);return;}
+    const char *id=text(get(next,"id")),*binding=text(get(next,"binding"));
+    unsigned hash=2166136261u;
+    for(const unsigned char *p=(const unsigned char *)id;*p;p++)hash=(hash^*p)*16777619u;
+    unsigned slot=hash%1024;
+    if(sent_probes[slot].until>now && !strcmp(sent_probes[slot].account,id) && !strcmp(sent_probes[slot].binding,binding))return;
+    strcpy(sent_probes[slot].account,id);
+    strcpy(sent_probes[slot].binding,binding);
+    sent_probes[slot].until=now+10;
+    cwr_standby_query(text(get(source,"id")),text(get(source,"binding")),id,binding);
+}
+static void advance_preparations(time_t now,time_t wall) {
+    for(unsigned i=0;i<PREPARATIONS;i++)if(preparations[i].source)advance_preparation(&preparations[i],now,wall);
+}
+static void remember_preparation(J *source,const SessionKey *key,StandbyCandidate *candidates,size_t count,time_t now,time_t wall) {
+    Preparation *plan=NULL;
+    for(unsigned i=0;i<PREPARATIONS;i++) {
+        Preparation *p=&preparations[i];
+        if(!p->source){if(!plan)plan=p;continue;}
+        if(!strcmp(text(get(source,"id")),text(get(p->source,"id"))) && !strcmp(key->scope,p->scope) &&
+           !strcmp(key->project,p->project) && !strcmp(key->model,p->model)){plan=p;break;}
+    }
+    if(plan && plan->source)clear_preparation(plan);
+    if(!plan || !count || count>MAX_ACCOUNTS-prepared_candidates){free(candidates);return;}
+    qsort(candidates,count,sizeof(*candidates),compare_standby);
+    plan->candidates=candidates;
+    plan->count=count;
+    prepared_candidates+=count;
+    plan->source=json_object_get(source);
+    strcpy(plan->scope,key->scope);strcpy(plan->project,key->project);strcpy(plan->model,key->model);
+    for(size_t i=0;i<count;i++)json_object_get(candidates[i].identity);
+    advance_preparation(plan,now,wall);
+}
+
+static int choose_new(J *candidates,J *preference,const Affinity *own,time_t now,time_t wall,J *low,const SessionKey *key) {
+    int best=-1;
+    CandidateRank best_rank={0};
+    StandbyCandidate *unknown=low?calloc(length(candidates),sizeof(*unknown)):NULL;
+    size_t unknown_count=0;
     J *accounts=get(snapshot,"accounts"),*config=get(snapshot,"config");
     unsigned groups[MAX_ACCOUNTS]={0},loads[MAX_ACCOUNTS]={0};
     CandidateIndex map[MAX_ACCOUNTS];size_t count=0;
@@ -327,7 +456,7 @@ static int choose_new(J *candidates,J *preference,const Affinity *own,time_t now
         if(active[i].expires>now){int n=indexed_candidate(map,count,active[i].account);if(n>=0)loads[n]++;}
         if(pending[i].expires>now){int n=indexed_candidate(map,count,pending[i].account);if(n>=0)loads[n]++;}
     }
-    size_t total=length(candidates),start=total?cursor++%total:0;
+    size_t total=length(candidates),start=total?(low?cursor:cursor++)%total:0;
     for(size_t k=0;k<total;k++) {
         size_t i=(start+k)%total;J *candidate=json_object_array_get_idx(candidates,i);
         const char *id=text(either(candidate,"ID","id"));
@@ -339,11 +468,22 @@ static int choose_new(J *candidates,J *preference,const Affinity *own,time_t now
         int64_t reset=json_object_get_int64(get(account,"reset_at")),card=json_object_get_int64(get(account,"card_expiry")),urgency=INT64_MAX;
         if(fresh&&json_object_get_int(get(config,"prefer_reset"))&&reset>wall)urgency=reset;
         if(fresh&&card>wall&&card<urgency)urgency=card;
-        int group=(int)groups[i];
-        if(best<0||priority>best_priority||(priority==best_priority&&(group>best_group||(group==best_group&&(fresh>best_fresh||(fresh==best_fresh&&(urgency<best_deadline||(urgency==best_deadline&&loads[i]<best_load)))))))) {
-            best=(int)i;best_priority=priority;best_group=group;best_fresh=fresh;best_deadline=urgency;best_load=loads[i];
+        CandidateRank rank={priority,(int)groups[i],fresh,urgency,loads[i],(unsigned)k};
+        if(low) {
+            if(!strcmp(id,text(get(low,"id"))))continue;
+            J *state=identity(id);
+            const char *status=text(get(state,"status"));
+            if(!status || strcmp(status,"available"))continue;
+            double remaining=five_hour_remaining(state,wall);
+            if(remaining<0 && unknown) {
+                rank.order=(unsigned)i;
+                unknown[unknown_count++]=(StandbyCandidate){rank,state};
+            }
+            if(remaining<=json_object_get_int(get(config,"early_switch_percent")))continue;
         }
+        if(best<0 || compare_rank(&rank,&best_rank)<0){best=(int)i;best_rank=rank;}
     }
+    if(low)remember_preparation(low,key,unknown,best<0?unknown_count:0,now,wall);
     return best;
 }
 static void observe_project(const char *scope,const char *project,const char *name,time_t at) {
@@ -388,6 +528,10 @@ J *cwr_scheduler_pick(J *request) {
     if(selection)for(unsigned i=0;i<SLOTS;i++)if(pending[i].expires>now&&!strcmp(pending[i].id,selection)) {
         int slot=pending[i].session_slot;
         int current=slot<0||(sessions[slot].expires>now&&sessions[slot].generation==pending[i].generation);
+        if(!current && pending[i].replay_binding[0]) {
+            const char *digest=text(get(identity(pending[i].account),"binding"));
+            current=digest && !strcmp(digest,pending[i].replay_binding);
+        }
         if(current&&candidate_index(candidates,pending[i].account)>=0&&!held(pending[i].account)&&!forbidden(pending[i].account)) {
             json_object_object_add(result,"Handled",json_object_new_boolean(1));
             json_object_object_add(result,"AuthID",json_object_new_string(pending[i].account));decision_reason=pending[i].reason[0]?pending[i].reason:"available_pool";goto done;
@@ -405,7 +549,7 @@ J *cwr_scheduler_pick(J *request) {
     } else if(bound>=0&&sessions[bound].account[0]) {
         chosen=candidate_index(candidates,sessions[bound].account);
         if(chosen>=0)decision_reason=bound==own?"session_affinity":"parent_affinity";
-        if(chosen>=0&&(held(sessions[bound].account)||inflight(sessions[bound].account,now)>=(unsigned)json_object_get_int(get(config,"max_inflight")))){reject(result,"scheduler_busy");goto done;}
+        if(chosen>=0 && held(sessions[bound].account)){reject(result,"scheduler_busy");goto done;}
         if(chosen<0) {
             const char *rebind=text(get(config,"rebind_on"));
             if(own>=0&&sessions[own].account[0]&&(!rebind||strcmp(rebind,"any")))preserve=1;else detached=1;
@@ -416,10 +560,24 @@ J *cwr_scheduler_pick(J *request) {
         J *p=json_object_array_get_idx(projects,i);
         if(!strcmp(text(get(p,"project")),key.project)){preference=get(p,"accounts");break;}
     }
-    if(chosen<0)chosen=choose_new(candidates,preference,own<0?NULL:&sessions[own],now,wall);
+    if(chosen<0)chosen=choose_new(candidates,preference,own<0?NULL:&sessions[own],now,wall,NULL,&key);
     if(chosen<0){reject(result,"scheduler_busy");goto done;}
+    int threshold=json_object_get_int(get(config,"early_switch_percent"));
+    if(!pin && threshold>0 && deadline>now) {
+        J *low=identity(text(either(json_object_array_get_idx(candidates,(size_t)chosen),"ID","id")));
+        double remaining=five_hour_remaining(low,wall);
+        if(remaining>0 && remaining<=json_object_get_int(get(config,"standby_query_percent"))) {
+            int spare=choose_new(candidates,preference,own<0?NULL:&sessions[own],now,wall,low,&key);
+            if(spare>=0 && remaining<=threshold) {
+                chosen=spare;decision_reason="early_switch";
+                // A quota-based temporary host fallback can still preserve an absent binding.
+                if(!preserve)detached=1;
+            }
+        }
+    }
     const char *account=text(either(json_object_array_get_idx(candidates,(size_t)chosen),"ID","id"));
-    if(!account){reject(result,"scheduler_busy");goto done;}
+    if(account)chosen_load=inflight(account,now);
+    if(!account || chosen_load>=(unsigned)json_object_get_int(get(config,"max_inflight"))){reject(result,"scheduler_busy");goto done;}
     if(!decision_reason) {
         if(own>=0&&sessions[own].failed_until>now)decision_reason="failover";
         else {
@@ -429,7 +587,7 @@ J *cwr_scheduler_pick(J *request) {
             decision_reason=preferred?"project_preference":fresh?"quota_load":"available_pool";
         }
     }
-    chosen_load=inflight(account,now);
+
     unsigned reservation=SLOTS,occupied=0;
     for(unsigned i=0;i<SLOTS;i++) {
         if(pending[i].expires<=now)reservation=i;else occupied++;
@@ -438,6 +596,10 @@ J *cwr_scheduler_pick(J *request) {
     if(reservation==SLOTS||occupied>=SLOTS){reject(result,"scheduler_busy");goto done;}
     /* Bind before exposing the choice so parallel first turns agree. */
     int slot=-1;
+    if(!preserve && own>=0 && decision_reason && !strcmp(decision_reason,"early_switch")) {
+        for(unsigned i=0;i<SLOTS;i++)if(pending[i].expires>now && pending[i].session_slot==own && pending[i].generation==sessions[own].generation)
+            strcpy(pending[i].replay_binding,sessions[own].binding);
+    }
     if(!preserve)slot=bind_session(&key,account,now,json_object_get_int(get(config,"session_ttl_seconds")),detached);
     else if(own>=0&&!pin)sessions[own].expires=now+json_object_get_int(get(config,"session_ttl_seconds"));
     pending[reservation]=(Execution){.expires=now+15,.session_slot=slot,.generation=slot<0?0:sessions[slot].generation};

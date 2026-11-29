@@ -10,20 +10,21 @@ import (
 const BatchLimit = 128
 
 type Event struct {
-	Sequence    uint64          `json:"sequence"`
-	Kind        string          `json:"kind"`
-	RequestID   string          `json:"request_id"`
-	Identity    string          `json:"identity,omitempty"`
-	AccountID   string          `json:"account_id,omitempty"`
-	At          time.Time       `json:"at"`
-	AuthIndex   string          `json:"auth_index,omitempty"`
-	Binding     string          `json:"binding,omitempty"`
-	Source      string          `json:"source,omitempty"`
-	Headers     http.Header     `json:"headers,omitempty"`
-	Quota       json.RawMessage `json:"quota,omitempty"`
-	Project     string          `json:"project,omitempty"`
-	ProjectName string          `json:"project_name,omitempty"`
-	Traffic     *Traffic        `json:"traffic,omitempty"`
+	Sequence      uint64          `json:"sequence"`
+	Kind          string          `json:"kind"`
+	RequestID     string          `json:"request_id"`
+	Identity      string          `json:"identity,omitempty"`
+	AccountID     string          `json:"account_id,omitempty"`
+	At            time.Time       `json:"at"`
+	AuthIndex     string          `json:"auth_index,omitempty"`
+	Binding       string          `json:"binding,omitempty"`
+	SourceBinding string          `json:"source_binding,omitempty"`
+	Source        string          `json:"source,omitempty"`
+	Headers       http.Header     `json:"headers,omitempty"`
+	Quota         json.RawMessage `json:"quota,omitempty"`
+	Project       string          `json:"project,omitempty"`
+	ProjectName   string          `json:"project_name,omitempty"`
+	Traffic       *Traffic        `json:"traffic,omitempty"`
 }
 
 // Traffic contains only allowlisted execution metadata. Credentials, headers,

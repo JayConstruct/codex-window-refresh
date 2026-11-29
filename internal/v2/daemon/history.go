@@ -15,10 +15,10 @@ func historyFilter(raw string) (store.TaskHistoryFilter, error) {
 		return filter, store.ErrInvalidTaskHistoryFilter
 	}
 	values, err := url.ParseQuery(raw)
-	if err != nil {
+	if err != nil || (values.Has("account_id") && !store.ValidID(values.Get("account_id"))) {
 		return filter, store.ErrInvalidTaskHistoryFilter
 	}
-	fields := map[string]*string{"search": &filter.Search, "type": &filter.Type, "source": &filter.Source,
+	fields := map[string]*string{"account_id": &filter.AccountID, "search": &filter.Search, "type": &filter.Type, "source": &filter.Source,
 		"trigger": &filter.Trigger, "status": &filter.Status, "from": &filter.From, "to": &filter.To,
 		"today_from": &filter.TodayFrom, "today_to": &filter.TodayTo}
 	for name, entries := range values {

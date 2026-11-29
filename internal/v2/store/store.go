@@ -56,28 +56,32 @@ type Item struct {
 	HoldReason  string `json:"hold_reason,omitempty"`
 }
 type Job struct {
-	InstanceID  string `json:"instance_id,omitempty"`
-	Revision    uint64 `json:"view_revision"`
-	ID          string `json:"job_id"`
-	Target      string `json:"account_id,omitempty"`
-	Phase       string `json:"phase"`
-	ErrorCode   string `json:"error_code,omitempty"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
-	Items       []Item `json:"items"`
-	Trigger     string `json:"trigger,omitempty"`
-	ScheduledAt string `json:"scheduled_at,omitempty"`
-	HoldReason  string `json:"hold_reason,omitempty"`
+	InstanceID  string     `json:"instance_id,omitempty"`
+	Revision    uint64     `json:"view_revision"`
+	ID          string     `json:"job_id"`
+	Target      string     `json:"account_id,omitempty"`
+	Phase       string     `json:"phase"`
+	ErrorCode   string     `json:"error_code,omitempty"`
+	CreatedAt   string     `json:"created_at"`
+	UpdatedAt   string     `json:"updated_at"`
+	Items       []Item     `json:"items"`
+	ItemPage    int        `json:"item_page,omitempty"`
+	ItemStatus  string     `json:"item_status,omitempty"`
+	Counts      *JobCounts `json:"counts,omitempty"`
+	Trigger     string     `json:"trigger,omitempty"`
+	ScheduledAt string     `json:"scheduled_at,omitempty"`
+	HoldReason  string     `json:"hold_reason,omitempty"`
 }
 type Run struct {
 	ID      string
 	Account Account
 }
 type Store struct {
-	db            *sql.DB
-	lock          *os.File
-	writer        chan struct{}
-	trafficReader chan struct{}
+	db               *sql.DB
+	lock             *os.File
+	writer           chan struct{}
+	trafficReader    chan struct{}
+	trafficListCache *cachedTrafficList
 }
 
 func ID() string {
@@ -467,6 +471,15 @@ func (s *Store) FinishWithStatus(ctx context.Context, r Run, quota json.RawMessa
 }
 
 func (s *Store) Job(ctx context.Context, id string) (Job, error) {
+	return s.JobItemPage(ctx, id, 0, false)
+}
+
+const jobItemPageSize = 20
+
+func (s *Store) JobItemPage(ctx context.Context, id string, page int, failedOnly bool) (Job, error) {
+	if page < 0 || page > 10000 || page == 0 && failedOnly {
+		return Job{}, errors.New("invalid_page")
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return Job{}, err
@@ -492,38 +505,64 @@ func (s *Store) Job(ctx context.Context, id string) (Job, error) {
 	if err != nil {
 		return j, err
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT i.account_id,i.phase,i.error_code,COALESCE(q.scheduled_at,''),COALESCE(p.trigger,?) FROM job_items i LEFT JOIN query_schedule q ON q.job_id=i.job_id AND q.account_id=i.account_id LEFT JOIN query_plans p ON p.job_id=i.job_id WHERE i.job_id=? ORDER BY i.account_id", plan.Trigger, id)
+	query := "SELECT i.account_id,i.phase,i.error_code,COALESCE(q.scheduled_at,''),COALESCE(p.trigger,?) FROM job_items i LEFT JOIN query_schedule q ON q.job_id=i.job_id AND q.account_id=i.account_id LEFT JOIN query_plans p ON p.job_id=i.job_id WHERE i.job_id=?"
+	if failedOnly {
+		query += " AND i.phase='failed'"
+		j.ItemStatus = "failed"
+	}
+	query += " ORDER BY i.account_id"
+	args := []any{plan.Trigger, id}
+	if page > 0 {
+		summaries, err := jobSummaries(ctx, tx, 1, false, id)
+		if err != nil {
+			return j, err
+		}
+		summary := summaries[0]
+		j.Counts = &summary.JobCounts
+		j.ScheduledAt, j.HoldReason = summary.ScheduledAt, summary.HoldReason
+		if j.Phase == "failed" && j.ErrorCode == "" {
+			j.ErrorCode = summary.ErrorCode
+		}
+		total := summary.Total
+		if failedOnly {
+			total = summary.Failed
+		}
+		j.ItemPage = min(page, max(1, (total+jobItemPageSize-1)/jobItemPageSize))
+		query += " LIMIT ? OFFSET ?"
+		args = append(args, jobItemPageSize, (j.ItemPage-1)*jobItemPageSize)
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return j, err
 	}
 	defer rows.Close()
+	excluded := plan.Automatic && !settings.Config.Allowed(time.Now())
+	running := false
 	for rows.Next() {
 		var i Item
 		if err = rows.Scan(&i.AccountID, &i.Phase, &i.ErrorCode, &i.ScheduledAt, &i.Trigger); err != nil {
 			return j, err
 		}
 		if i.Phase == "queued" {
-			if j.ScheduledAt == "" || i.ScheduledAt < j.ScheduledAt {
+			if page == 0 && (j.ScheduledAt == "" || i.ScheduledAt < j.ScheduledAt) {
 				j.ScheduledAt = i.ScheduledAt
 			}
-			if plan.Automatic && !settings.Config.Allowed(time.Now()) {
+			if excluded {
 				i.HoldReason = "excluded_hours"
+				if page == 0 {
+					j.HoldReason = i.HoldReason
+				}
 			}
 		}
+		running = running || i.Phase == "running"
 		j.Items = append(j.Items, i)
 	}
 	if err = rows.Err(); err != nil {
 		return j, err
 	}
 	rows.Close()
-	for _, item := range j.Items {
-		if item.Phase == "running" {
-			j.HoldReason = ""
-			break
-		}
-		if item.HoldReason != "" {
-			j.HoldReason = item.HoldReason
-		}
+	if page == 0 && running {
+		j.HoldReason = ""
 	}
 	return j, tx.Commit()
 }

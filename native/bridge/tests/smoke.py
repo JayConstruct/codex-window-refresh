@@ -250,6 +250,9 @@ class NativeBridge(unittest.TestCase):
         self.assertEqual(status, 200, settings)
         self.assertFalse(settings['config']['enabled'])
         self.assertEqual(self.management('reset-cards')[0], 200)
+        for invalid in (None, 5.1, "5", 11):
+            invalid_config = {**settings['config'], 'early_switch_percent':invalid}
+            self.assertEqual(self.management('scheduling', 'POST', {'revision': settings['revision'], 'config':invalid_config})[0], 400)
         settings['config']['max_inflight'] = 3
         settings['config']['projects'] = [
             {'project': f'project-{index}', 'accounts': [f'account-{index}'],
@@ -282,6 +285,19 @@ class NativeBridge(unittest.TestCase):
             if job['phase'] in ('completed', 'failed'): break
             time.sleep(.02)
         self.assertEqual(job['phase'], 'completed', job)
+        job_id = accepted['job_id']
+        status, summaries = self.management('jobs', query={'kind': ['summaries'], 'job_id': [job_id + ',absent']})
+        self.assertEqual(status, 200, summaries)
+        self.assertEqual([(s['id'], s['completed']) for s in summaries['jobs']], [(job_id, 1)])
+        status, detail = self.management('jobs', query={'job_id': [job_id], 'page': ['1'], 'status': ['failed']})
+        self.assertEqual(status, 200, detail)
+        self.assertEqual((detail['items'], detail['counts']['total'], detail['item_page']), ([], 1, 1))
+        status, exact = self.management('accounts', query={'account_id': ['a']})
+        self.assertEqual(status, 200, exact)
+        self.assertEqual([a['id'] for a in exact['accounts']], ['a'])
+        status, history = self.management('task-history', query={'account_id': ['a']})
+        self.assertEqual(status, 200, history)
+        self.assertIn(job_id, [r['job_id'] for r in history['records']])
         status, cards = self.management('reset-cards')
         self.assertEqual(status, 200, cards)
         account = next(a for a in cards['accounts'] if a['account_id']=='a')
@@ -321,6 +337,153 @@ class NativeBridge(unittest.TestCase):
 
     def sticky_completed(self, request_id, metadata, outcome='succeeded', status=200):
         self.call('request.complete', {'RequestID': request_id, 'Metadata': metadata, 'Outcome': outcome, 'StatusCode': status, 'Error':'private-error-not-retained'})
+
+    def test_five_hour_switch_respects_threshold_pin_and_reservations(self):
+        snapshot = self.routing_snapshot([{'project': 'work', 'accounts': ['a']}], cap=32)
+        snapshot['config'].update(early_switch_percent=5, standby_query_percent=10)
+        a, b = snapshot['identities']
+        until = int(time.time()) + 120
+        a.update(five_hour_remaining=11, five_hour_valid_until=until)
+        b.update(five_hour_remaining=80, five_hour_valid_until=until)
+        self.sticky_snapshot(snapshot)
+        old, choice = self.sticky_pick('main', project='work')
+        self.assertEqual(choice['AuthID'], 'a')
+        active, choice = self.sticky_pick('main', project='work')
+        metadata = self.sticky_started(active, choice, 'long-running')
+        for balance in (10, 5.1):
+            a['five_hour_remaining'] = balance
+            self.sticky_snapshot(snapshot)
+            self.assertEqual(self.sticky_pick('main', project='work')[1]['AuthID'], 'a')
+        a['five_hour_remaining'] = 5
+        self.sticky_snapshot(snapshot)
+        pin = self.routing_request('work', 'main')
+        pin['Options']['Metadata']['pinned_auth_id'] = 'a'
+        self.assertEqual(self.call('scheduler.pick', pin)['result']['AuthID'], 'a')
+        self.assertEqual(self.sticky_pick('child', parent='main', project='work')[1]['AuthID'], 'b')
+        move, choice = self.sticky_pick('main', project='work')
+        self.assertEqual(choice['AuthID'], 'b')
+        self.assertEqual(self.call('scheduler.pick', move)['result']['AuthID'], 'b')
+        self.assertEqual(self.call('scheduler.pick', old)['result']['AuthID'], 'a')
+        self.sticky_completed('long-running', metadata, 'failed', 429)
+        a['five_hour_remaining'] = 90
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(self.sticky_pick('main', project='work')[1]['AuthID'], 'b')
+        reasons = [e['traffic']['reason'] for e in self.rpc('bridge.events.pull', {'after': 0},
+                   self.rpc('bridge.hello')['result']['bridge_instance_id'])['result']['events']
+                   if e.get('traffic', {}).get('phase') == 'decision']
+        self.assertIn('early_switch', reasons)
+
+    def test_five_hour_prepares_unknown_candidates_serially_without_another_pick(self):
+        snapshot = self.routing_snapshot([{'project': 'work', 'accounts': ['a']}], cap=32)
+        snapshot['config'].update(early_switch_percent=5, standby_query_percent=10)
+        a, b = snapshot['identities']
+        until = int(time.time()) + 120
+        a.update(five_hour_remaining=11, five_hour_valid_until=until)
+        b.update(five_hour_remaining=80, five_hour_valid_until=int(time.time())-1)
+        snapshot['identities'].append({'id':'c','binding':'binding-c','status':'available'})
+        candidates = self.routing_request()['Candidates'] + [{'ID':'c','Provider':'codex'}]
+        instance = self.rpc('bridge.hello')['result']['bridge_instance_id']
+        def probes():
+            events = self.rpc('bridge.events.pull', {'after': 0}, instance)['result']['events']
+            return [e['account_id'] for e in events if e['kind']=='standby_query']
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(self.sticky_pick('main', project='work', candidates=candidates)[1]['AuthID'], 'a')
+        self.assertEqual(probes(), [])
+        a['five_hour_remaining'] = 10
+        self.sticky_snapshot(snapshot)
+        for _ in range(3):
+            self.assertEqual(self.sticky_pick('main', project='work', candidates=candidates)[1]['AuthID'], 'a')
+        self.assertEqual(probes(), ['b'])
+        b['standby_pending'] = True
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(probes(), ['b'])
+        b.update(standby_pending=False, standby_retry_at=until)
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(probes(), ['b','c'])
+        a['five_hour_remaining'] = 4
+        snapshot['identities'][2].update(five_hour_remaining=3,five_hour_valid_until=until)
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(self.sticky_pick('main', project='work', candidates=candidates)[1]['AuthID'], 'a')
+        b.update(five_hour_remaining=70,five_hour_valid_until=until)
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(self.sticky_pick('new', project='work', candidates=candidates)[1]['AuthID'], 'b')
+        snapshot['config']['early_switch_percent'] = 0
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(self.sticky_pick('main', project='work', candidates=candidates)[1]['AuthID'], 'a')
+        self.assertEqual(probes(), ['b','c'])
+
+    def test_five_hour_switch_respects_capacity_and_stale_source(self):
+        snapshot = self.routing_snapshot([{'project':'work','accounts':['a']}], cap=1)
+        snapshot['config'].update(early_switch_percent=5, standby_query_percent=10)
+        a, b = snapshot['identities']
+        until = int(time.time()) + 90
+        a.update(five_hour_remaining=20, five_hour_valid_until=until)
+        b.update(five_hour_remaining=80, five_hour_valid_until=until)
+        self.sticky_snapshot(snapshot)
+        req, choice = self.sticky_pick('main', project='work')
+        self.assertEqual(choice['AuthID'], 'a')
+        meta = self.sticky_started(req, choice, 'main-old')
+        pin = self.routing_request()
+        pin['Options']['Metadata']['pinned_auth_id'] = 'b'
+        busy = self.call('scheduler.pick', pin)['result']
+        occupied = self.sticky_started(pin, busy, 'busy-b')
+        a['five_hour_remaining'] = 4
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(self.sticky_pick('main', project='work')[1].get('RejectCode'), 'scheduler_busy')
+        self.sticky_completed('main-old',meta)
+        req, choice = self.sticky_pick('main', project='work')
+        self.assertEqual(choice['AuthID'],'a')
+        self.sticky_completed('main-retry', self.sticky_started(req,choice,'main-retry'))
+        self.sticky_completed('busy-b',occupied)
+        a['five_hour_valid_until'] = int(time.time()) - 1
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(self.sticky_pick('main', project='work')[1]['AuthID'],'a')
+        a['five_hour_valid_until'] = until
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(self.sticky_pick('main', project='work')[1]['AuthID'],'b')
+
+    def test_five_hour_switch_queries_spare_through_daemon(self):
+        self.allow_quota_http = True
+        self.quota_body = json.dumps({'rate_limit': {'allowed': True, 'primary_window': {
+            'used_percent': 0, 'limit_window_seconds': 18000, 'reset_after_seconds': 18000}}}).encode()
+        self.start_daemon()
+        self.wait_wake_fixture_ready()
+        _, settings = self.management('scheduling')
+        settings['config'].update(enabled=True, projects=[{'project':'work','accounts':['a']}])
+        self.assertEqual(self.management('scheduling', 'POST', {'revision':settings['revision'], 'config':settings['config']})[0], 200)
+        def pick():
+            request, choice = self.sticky_pick('session', project='work')
+            if 'AuthID' in choice:
+                rid = request['Options']['Metadata']['selection_id']
+                meta = self.sticky_started(request, choice, rid)
+                self.sticky_completed(rid, meta)
+            return choice.get('AuthID')
+        def observe(used):
+            rid = 'observed-'+used
+            self.call('request.intercept_after', {'RequestID':rid, 'Metadata':{'selected_auth_id':'a'}})
+            self.call('response.intercept_after', {'RequestID':rid, 'ResponseHeaders':self.quota_headers(used)})
+            self.call('request.complete', {'RequestID':rid})
+        deadline = time.monotonic()+8
+        while pick() != 'a':
+            self.assertLess(time.monotonic(),deadline)
+            time.sleep(.1)
+        observe('90')
+        deadline = time.monotonic()+10
+        while not self.quota_requests:
+            self.assertEqual(pick(),'a')
+            self.assertLess(time.monotonic(),deadline)
+            time.sleep(.15)
+        observe('95')
+        deadline = time.monotonic()+10
+        while pick() != 'b':
+            self.assertLess(time.monotonic(),deadline)
+            time.sleep(.15)
+        self.assertEqual(len(self.quota_requests),1)
+        status, history = self.management('task-history', query={'trigger':['standby_query']})
+        self.assertEqual(status,200)
+        self.assertEqual([(r['account_id'], r['trigger'], r['status']) for r in history['records']],
+                         [('b', 'standby_query', 'completed')])
+        self.assertEqual(self.models,0)
 
     def test_sticky_existing_binding_precedes_project_reset_and_recovered_priority(self):
         snapshot = self.routing_snapshot([{'project':'work','accounts':['a']}])

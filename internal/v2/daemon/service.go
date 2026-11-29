@@ -326,7 +326,9 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 503, "storage_unavailable")
 			return
 		}
-		writeJSON(w, 200, map[string]any{"version": version.Version, "instance_id": s.instance, "view_revision": view.Revision, "accounts_revision": view.AccountsRevision, "activity": view.Activity, "inventory": view.Inventory, "dashboard": view.Dashboard, "query_settings": view.QuerySettings, "protocol_version": 1, "read_only": true, "schema_version": 12, "query_timeout_seconds": s.options.QueryTimeout.Seconds(), "query_concurrency": s.options.QueryConcurrency, "last_error": s.lastError(), "capabilities": map[string]any{"traffic_records": true, "traffic_analysis": true, "quota_query": true, "model_execution": s.wakeSupported(), "wake_settings": true, "automatic_wake": s.wakeSupported(), "prompt_generation": s.generationSupported(), "editable_generation_prompt": s.editableGenerationPrompt(), "generation_accounts": s.generationAccountsSupported(), "prompt_generation_providers": s.generationProviders(), "model_settings": true, "account_models": s.accountModelsSupported(), "activity_tracking": true, "passive_quota": true, "inventory_sync": s.options.RequestInventorySync != nil, "query_settings": true, "automatic_quota_query": true, "randomized_quota_query": true}, "retention": map[string]any{"history_seconds": s.options.Retention.HistoryAge.Seconds(), "terminal_jobs": s.options.Retention.TerminalJobs, "idempotency_seconds": 30 * 24 * 60 * 60}})
+		writeJSON(w, 200, map[string]any{"version": version.Version, "instance_id": s.instance, "view_revision": view.Revision, "accounts_revision": view.AccountsRevision,
+			"wake_settings_revision": view.WakeSettingsRevision, "wake_history_revision": view.WakeHistoryRevision, "scheduling_revision": view.SchedulingRevision,
+			"activity": view.Activity, "inventory": view.Inventory, "dashboard": view.Dashboard, "query_settings": view.QuerySettings, "protocol_version": 1, "read_only": true, "schema_version": 12, "query_timeout_seconds": s.options.QueryTimeout.Seconds(), "query_concurrency": s.options.QueryConcurrency, "last_error": s.lastError(), "capabilities": map[string]any{"compact_panel_reads": true, "traffic_records": true, "traffic_analysis": true, "quota_query": true, "model_execution": s.wakeSupported(), "wake_settings": true, "automatic_wake": s.wakeSupported(), "prompt_generation": s.generationSupported(), "editable_generation_prompt": s.editableGenerationPrompt(), "generation_accounts": s.generationAccountsSupported(), "prompt_generation_providers": s.generationProviders(), "model_settings": true, "account_models": s.accountModelsSupported(), "activity_tracking": true, "passive_quota": true, "inventory_sync": s.options.RequestInventorySync != nil, "query_settings": true, "automatic_quota_query": true, "randomized_quota_query": true}, "retention": map[string]any{"history_seconds": s.options.Retention.HistoryAge.Seconds(), "terminal_jobs": s.options.Retention.TerminalJobs, "idempotency_seconds": 30 * 24 * 60 * 60}})
 	case "GET /api/v2/traffic":
 		s.traffic(w, r)
 	case "POST /api/v2/traffic-callers":
@@ -363,7 +365,8 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
 		s.createJob(w, r)
 	case "GET /api/v2/jobs":
 		id := r.URL.Query().Get("job_id")
-		if id == "" && !r.URL.Query().Has("job_id") {
+		tracked := r.URL.Query().Get("kind") == "summaries"
+		if tracked || (id == "" && !r.URL.Query().Has("job_id")) {
 			limit := 20
 			if raw := r.URL.Query().Get("limit"); raw != "" {
 				var err error
@@ -373,7 +376,22 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			page, err := s.Store.RecentJobsPage(r.Context(), limit)
+			var ids []string
+			if tracked {
+				ids = strings.Split(id, ",")
+				if len(ids) > 30 || len(id) > 1024 {
+					apiError(w, 400, "job_id_required")
+					return
+				}
+				for _, key := range ids {
+					if !store.ValidID(key) {
+						apiError(w, 400, "job_id_required")
+						return
+					}
+				}
+				limit = len(ids)
+			}
+			page, err := s.Store.RecentJobsPage(r.Context(), limit, ids...)
 			if err != nil {
 				apiError(w, 503, "storage_unavailable")
 				return
@@ -385,7 +403,23 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 400, "job_id_required")
 			return
 		}
-		j, err := s.Store.Job(r.Context(), id)
+		var j store.Job
+		var err error
+		if r.URL.Query().Has("page") {
+			page, e := strconv.Atoi(r.URL.Query().Get("page"))
+			if e != nil || page < 1 || page > 10000 {
+				apiError(w, 400, "invalid_page")
+				return
+			}
+			status := r.URL.Query().Get("status")
+			if status != "" && status != "failed" {
+				apiError(w, 400, "invalid_status")
+				return
+			}
+			j, err = s.Store.JobItemPage(r.Context(), id, page, status == "failed")
+		} else {
+			j, err = s.Store.Job(r.Context(), id)
+		}
 		if err != nil {
 			status := 503
 			if errors.Is(err, store.ErrNotFound) {
@@ -397,6 +431,21 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
 		j.InstanceID = s.instance
 		writeJSON(w, 200, j)
 	case "GET /api/v2/accounts":
+		if values := r.URL.Query(); values.Has("account_id") {
+			id := values.Get("account_id")
+			if len(values) != 1 || len(values["account_id"]) != 1 || !store.ValidID(id) {
+				apiError(w, 400, "invalid_account_filter")
+				return
+			}
+			page, err := s.Store.AccountByID(r.Context(), id)
+			if err != nil {
+				apiError(w, 503, "storage_unavailable")
+				return
+			}
+			page.InstanceID = s.instance
+			writeJSON(w, 200, page)
+			return
+		}
 		search, status := r.URL.Query().Get("search"), r.URL.Query().Get("status")
 		if len(search) > 256 || strings.ContainsAny(search, "\x00\r\n") {
 			apiError(w, 400, "invalid_search")

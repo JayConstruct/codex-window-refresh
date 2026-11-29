@@ -21,20 +21,24 @@ type DashboardTasks struct {
 	Querying int `json:"querying"`
 }
 
+type JobCounts struct {
+	Completed int `json:"completed"`
+	Failed    int `json:"failed"`
+	Total     int `json:"total"`
+	Waiting   int `json:"waiting"`
+	Querying  int `json:"querying"`
+}
+
 type JobSummary struct {
+	JobCounts
 	ID          string `json:"id"`
 	Target      string `json:"target"`
 	Phase       string `json:"phase"`
 	CreatedAt   string `json:"created_at"`
 	UpdatedAt   string `json:"updated_at"`
-	Completed   int    `json:"completed"`
-	Failed      int    `json:"failed"`
-	Total       int    `json:"total"`
 	ErrorCode   string `json:"error_code,omitempty"`
 	Trigger     string `json:"trigger"`
 	ScheduledAt string `json:"scheduled_at,omitempty"`
-	Waiting     int    `json:"waiting"`
-	Querying    int    `json:"querying"`
 	HoldReason  string `json:"hold_reason,omitempty"`
 }
 
@@ -87,13 +91,24 @@ func freshQuotaField(snapshot quota.Snapshot, field string, at time.Time) bool {
 	return !observed.IsZero() && !observed.After(at) && at.Sub(observed) <= DashboardQuotaMaxAge
 }
 
-func quotaState(raw []byte, at time.Time) (bool, bool) {
+func decodeQuotaSnapshot(raw []byte) *quota.Snapshot {
 	var snapshot quota.Snapshot
-	if json.Unmarshal(raw, &snapshot) != nil || snapshot.Permission == nil || snapshot.FiveHour == nil || snapshot.Weekly == nil {
+	if json.Unmarshal(raw, &snapshot) != nil {
+		return nil
+	}
+	return &snapshot
+}
+
+func quotaState(raw []byte, at time.Time) (bool, bool) {
+	return snapshotState(decodeQuotaSnapshot(raw), at)
+}
+
+func snapshotState(snapshot *quota.Snapshot, at time.Time) (bool, bool) {
+	if snapshot == nil || snapshot.Permission == nil || snapshot.FiveHour == nil || snapshot.Weekly == nil {
 		return false, false
 	}
 	for _, field := range []string{"permission", "five_hour", "weekly"} {
-		if !freshQuotaField(snapshot, field, at) {
+		if !freshQuotaField(*snapshot, field, at) {
 			return false, false
 		}
 	}
@@ -119,9 +134,8 @@ func quotaState(raw []byte, at time.Time) (bool, bool) {
 
 // Display availability uses the last reported balance until its reset boundary.
 // Active-window capacity above remains fresh evidence for automatic preparation.
-func quotaAvailable(raw []byte, at time.Time) bool {
-	var snapshot quota.Snapshot
-	if json.Unmarshal(raw, &snapshot) != nil || snapshot.Permission == nil || *snapshot.Permission != core.PermissionAllowed || snapshot.FiveHour == nil || snapshot.Weekly == nil {
+func snapshotAvailable(snapshot *quota.Snapshot, at time.Time) bool {
+	if snapshot == nil || snapshot.Permission == nil || *snapshot.Permission != core.PermissionAllowed || snapshot.FiveHour == nil || snapshot.Weekly == nil {
 		return false
 	}
 	for _, field := range []string{"permission", "five_hour", "weekly"} {
@@ -159,11 +173,21 @@ func dashboardErrorCode(code string) string {
 	return "quota_query_failed"
 }
 
-func jobSummaries(ctx context.Context, tx *sql.Tx, limit int, active bool) ([]JobSummary, error) {
+func jobSummaries(ctx context.Context, tx *sql.Tx, limit int, active bool, ids ...string) ([]JobSummary, error) {
 	if limit < 1 || limit > 100 {
 		return nil, errors.New("invalid_limit")
 	}
 	order := "ORDER BY j.updated_at DESC,j.id DESC"
+	args := []any{}
+	if len(ids) > 0 {
+		raw, err := json.Marshal(ids)
+		if err != nil {
+			return nil, err
+		}
+		order = "WHERE j.id IN (SELECT value FROM json_each(?)) " + order
+		args = append(args, string(raw))
+	}
+	args = append(args, limit)
 	if active {
 		order = "WHERE j.phase IN ('queued','running','blocked') ORDER BY j.created_at,j.id"
 	}
@@ -180,7 +204,7 @@ func jobSummaries(ctx context.Context, tx *sql.Tx, limit int, active bool) ([]Jo
  COALESCE((SELECT min(q.scheduled_at) FROM query_schedule q JOIN job_items i ON i.job_id=q.job_id AND i.account_id=q.account_id WHERE i.job_id=j.id AND i.phase='queued'),''),
  (SELECT count(*) FROM job_items i WHERE i.job_id=j.id AND i.phase='queued'),
  (SELECT count(*) FROM job_items i WHERE i.job_id=j.id AND i.phase='running'),COALESCE(p.automatic,0)
- FROM jobs j LEFT JOIN query_plans p ON p.job_id=j.id `+order+` LIMIT ?`, limit)
+ FROM jobs j LEFT JOIN query_plans p ON p.job_id=j.id `+order+` LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -206,7 +230,7 @@ func (s *Store) RecentJobs(ctx context.Context, limit int) ([]JobSummary, error)
 	return page.Jobs, err
 }
 
-func (s *Store) RecentJobsPage(ctx context.Context, limit int) (JobSummaryPage, error) {
+func (s *Store) RecentJobsPage(ctx context.Context, limit int, ids ...string) (JobSummaryPage, error) {
 	page := JobSummaryPage{Jobs: []JobSummary{}}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -216,7 +240,7 @@ func (s *Store) RecentJobsPage(ctx context.Context, limit int) (JobSummaryPage, 
 	if err = tx.QueryRowContext(ctx, "SELECT revision FROM view_state WHERE singleton=1").Scan(&page.Revision); err != nil {
 		return page, err
 	}
-	page.Jobs, err = recentJobs(ctx, tx, limit)
+	page.Jobs, err = jobSummaries(ctx, tx, limit, false, ids...)
 	if err != nil {
 		return page, err
 	}
@@ -258,8 +282,9 @@ func readDashboard(ctx context.Context, tx *sql.Tx, revision, accountsRevision u
 		default:
 			dashboard.Unavailable++
 		}
-		known, capacity := quotaState([]byte(raw), at)
-		available := status == "available" && quotaAvailable([]byte(raw), at)
+		snapshot := decodeQuotaSnapshot([]byte(raw))
+		known, capacity := snapshotState(snapshot, at)
+		available := status == "available" && snapshotAvailable(snapshot, at)
 		if available {
 			dashboard.QuotaAvailable++
 		}
@@ -269,14 +294,11 @@ func readDashboard(ctx context.Context, tx *sql.Tx, revision, accountsRevision u
 				dashboard.UnknownEnabled++
 			}
 		}
-		if display == "quota_exhausted" {
-			var snapshot quota.Snapshot
-			if json.Unmarshal([]byte(raw), &snapshot) == nil {
-				if snapshot.Weekly != nil && snapshot.Weekly.Remaining != nil && snapshot.Weekly.Remaining.Value == 0 {
-					dashboard.WeeklyExhausted++
-				} else {
-					dashboard.FiveHourExhausted++
-				}
+		if display == "quota_exhausted" && snapshot != nil {
+			if snapshot.Weekly != nil && snapshot.Weekly.Remaining != nil && snapshot.Weekly.Remaining.Value == 0 {
+				dashboard.WeeklyExhausted++
+			} else {
+				dashboard.FiveHourExhausted++
 			}
 		}
 

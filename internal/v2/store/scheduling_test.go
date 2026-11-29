@@ -73,20 +73,23 @@ func TestSchedulingReadsOldSettingsAndPersistsExplicitStickyOptions(t *testing.T
 	json.Unmarshal(raw, &old)
 	delete(old, "subagent_affinity")
 	delete(old, "rebind_on")
+	delete(old, "early_switch_percent")
+	delete(old, "standby_query_percent")
 	raw, _ = json.Marshal(old)
 	if _, err := s.db.ExecContext(ctx, "INSERT INTO scheduling_settings VALUES(1,7,?)", string(raw)); err != nil {
 		t.Fatal(err)
 	}
 	settings, err := s.SchedulingSettings(ctx)
-	if err != nil || settings.Revision != 7 || !settings.Config.SubagentAffinity || settings.Config.RebindOn != "quota" {
+	if err != nil || settings.Revision != 7 || settings.Config.EarlySwitchPercent != 5 || settings.Config.StandbyQueryPercent != 10 || !settings.Config.SubagentAffinity || settings.Config.RebindOn != "quota" {
 		t.Fatal(settings, err)
 	}
+	settings.Config.EarlySwitchPercent = 0
 	settings.Config.SubagentAffinity, settings.Config.RebindOn = false, "any"
 	if _, err = s.SaveScheduling(ctx, 7, settings.Config); err != nil {
 		t.Fatal(err)
 	}
 	settings, err = s.SchedulingSettings(ctx)
-	if err != nil || settings.Revision != 8 || settings.Config.SubagentAffinity || settings.Config.RebindOn != "any" {
+	if err != nil || settings.Revision != 8 || settings.Config.EarlySwitchPercent != 0 || settings.Config.SubagentAffinity || settings.Config.RebindOn != "any" {
 		t.Fatal(settings, err)
 	}
 }

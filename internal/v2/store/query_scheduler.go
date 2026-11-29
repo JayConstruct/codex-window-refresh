@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"codex-window-refresh/internal/core"
-	"codex-window-refresh/internal/v2/policy"
 	"codex-window-refresh/internal/v2/quota"
 )
 
@@ -29,7 +28,7 @@ type queryTimer struct {
 	UpdatedAt string
 }
 
-func timerReady(ctx context.Context, tx *sql.Tx, account Account, trigger, cycle string, at time.Time, config policy.QueryConfig) (queryTimer, bool, error) {
+func timerReady(ctx context.Context, tx *sql.Tx, account Account, trigger, cycle string, at time.Time, completedInterval time.Duration, resetAt time.Time) (queryTimer, bool, error) {
 	var timer queryTimer
 	err := tx.QueryRowContext(ctx, "SELECT binding,cycle,job_id,phase,attempts,updated_at FROM query_timers WHERE account_id=? AND kind=?", account.ID, trigger).Scan(&timer.Binding, &timer.Cycle, &timer.JobID, &timer.Phase, &timer.Attempts, &timer.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && (timer.Binding != account.Binding || timer.Cycle != cycle) {
@@ -41,22 +40,16 @@ func timerReady(ctx context.Context, tx *sql.Tx, account Account, trigger, cycle
 	switch timer.Phase {
 	case "queued", "running", "blocked":
 		return timer, false, nil
-	case "completed":
-		if trigger != "periodic" {
+	case "completed", "failed":
+		if timer.Phase == "completed" && completedInterval <= 0 {
 			return timer, false, nil
 		}
 		updated, err := time.Parse(time.RFC3339Nano, timer.UpdatedAt)
 		if err != nil {
 			return timer, false, err
 		}
-		return timer, !at.Before(updated.Add(time.Duration(config.Interval) * time.Second)), nil
-	case "failed":
-		updated, err := time.Parse(time.RFC3339Nano, timer.UpdatedAt)
-		if err != nil {
-			return timer, false, err
-		}
-		delay := min(15*time.Minute, 30*time.Second*time.Duration(1<<min(max(timer.Attempts-1, 0), 5)))
-		return timer, !at.Before(updated.Add(delay)), nil
+		retry := nextQueryAttempt(timer.Phase, updated, timer.Attempts, completedInterval, resetAt)
+		return timer, !at.Before(retry), nil
 	case "cancelled":
 		return timer, true, nil
 	}
@@ -206,7 +199,11 @@ func (st *Store) ScheduleQueries(ctx context.Context, at time.Time) (int, error)
 						continue
 					}
 				}
-				timer, ready, err := timerReady(ctx, tx, account, entry.kind, entry.cycle, at, config)
+				interval := time.Duration(0)
+				if entry.kind == "periodic" {
+					interval = time.Duration(config.Interval) * time.Second
+				}
+				timer, ready, err := timerReady(ctx, tx, account, entry.kind, entry.cycle, at, interval, time.Time{})
 				if err != nil {
 					return err
 				}
@@ -214,19 +211,8 @@ func (st *Store) ScheduleQueries(ctx context.Context, at time.Time) (int, error)
 					continue
 				}
 				plan := QueryPlan{Trigger: entry.kind, Automatic: true, Min: config.Delay.Min, Max: config.Delay.Max}
-				jobID, scheduled, fresh, err := enqueueAutomatic(ctx, tx, account, plan, at)
+				fresh, err := queueTimedQuery(ctx, tx, account, plan, entry.cycle, timer, at)
 				if err != nil {
-					return err
-				}
-				attempts := 1
-				if timer.Phase == "failed" {
-					attempts = timer.Attempts + 1
-				}
-				var phase string
-				if err = tx.QueryRowContext(ctx, "SELECT phase FROM jobs WHERE id=?", jobID).Scan(&phase); err != nil {
-					return err
-				}
-				if _, err = tx.ExecContext(ctx, `INSERT INTO query_timers VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,kind) DO UPDATE SET binding=excluded.binding,cycle=excluded.cycle,next_at=excluded.next_at,job_id=excluded.job_id,phase=excluded.phase,attempts=excluded.attempts,updated_at=excluded.updated_at`, account.ID, entry.kind, account.Binding, entry.cycle, scheduled, jobID, phase, attempts, queryStamp(at)); err != nil {
 					return err
 				}
 				if fresh {
@@ -244,4 +230,38 @@ func (st *Store) ScheduleQueries(ctx context.Context, at time.Time) (int, error)
 		return 0, err
 	}
 	return created, nil
+}
+
+func queueTimedQuery(ctx context.Context, tx *sql.Tx, account Account, plan QueryPlan, cycle string, timer queryTimer, at time.Time) (bool, error) {
+	jobID, scheduled, fresh, err := enqueueAutomatic(ctx, tx, account, plan, at)
+	if err != nil {
+		return false, err
+	}
+	attempts := 1
+	if timer.Phase == "failed" {
+		attempts = timer.Attempts + 1
+	}
+	var phase string
+	if err = tx.QueryRowContext(ctx, "SELECT phase FROM jobs WHERE id=?", jobID).Scan(&phase); err != nil {
+		return false, err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO query_timers VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,kind) DO UPDATE SET binding=excluded.binding,cycle=excluded.cycle,next_at=excluded.next_at,job_id=excluded.job_id,phase=excluded.phase,attempts=excluded.attempts,updated_at=excluded.updated_at`, account.ID, plan.Trigger, account.Binding, cycle, scheduled, jobID, phase, attempts, queryStamp(at)); err != nil {
+		return false, err
+	}
+	return fresh, nil
+}
+
+func nextQueryAttempt(phase string, updated time.Time, attempts int, completedInterval time.Duration, resetAt time.Time) time.Time {
+	switch phase {
+	case "failed":
+		backoff := min(15*time.Minute, 30*time.Second*time.Duration(1<<min(max(attempts-1, 0), 5)))
+		return updated.Add(backoff)
+	case "completed":
+		next := updated.Add(completedInterval)
+		if resetAt.After(updated) && resetAt.Before(next) {
+			return resetAt
+		}
+		return next
+	}
+	return time.Time{}
 }

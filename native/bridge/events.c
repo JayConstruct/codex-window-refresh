@@ -318,6 +318,15 @@ static void enqueue(J*event) {
     else loss_epoch++;
     pthread_mutex_unlock(&mu);
 }
+void cwr_standby_query(const char *source,const char *source_binding,const char *target,const char *binding) {
+    J *event=json_object_new_object();
+    json_object_object_add(event,"kind",json_object_new_string("standby_query"));
+    json_object_object_add(event,"request_id",json_object_new_string(source));
+    json_object_object_add(event,"source_binding",json_object_new_string(source_binding));
+    json_object_object_add(event,"account_id",json_object_new_string(target));
+    json_object_object_add(event,"binding",json_object_new_string(binding));
+    enqueue(event);json_object_put(event);
+}
 /* Called only with bounded, validated directory IDs from the scheduler. */
 void cwr_project_observed(const char *project,const char *name) {
     J *event=json_object_new_object();

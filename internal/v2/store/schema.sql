@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS jobs(
  error_code TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_pending ON jobs(expanded,created_at);
+CREATE INDEX IF NOT EXISTS jobs_target_id ON jobs(target,id);
 CREATE TABLE IF NOT EXISTS query_runs(
  id TEXT PRIMARY KEY, account_id TEXT NOT NULL, auth_index TEXT NOT NULL, phase TEXT NOT NULL, started_at TEXT NOT NULL,
  outcome_hash TEXT NOT NULL DEFAULT ''
@@ -28,6 +29,8 @@ CREATE TABLE IF NOT EXISTS job_items(
 );
 CREATE INDEX IF NOT EXISTS items_queue ON job_items(phase,account_id);
 CREATE INDEX IF NOT EXISTS items_run ON job_items(run_id);
+CREATE INDEX IF NOT EXISTS items_account_job ON job_items(account_id,job_id);
+CREATE INDEX IF NOT EXISTS items_job_phase ON job_items(job_id,phase,account_id);
 CREATE INDEX IF NOT EXISTS jobs_retention ON jobs(phase,updated_at);
 CREATE TABLE IF NOT EXISTS view_state(
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL,
@@ -98,7 +101,16 @@ CREATE TABLE IF NOT EXISTS wake_responses(
  job_id TEXT PRIMARY KEY REFERENCES wake_jobs(id) ON DELETE CASCADE,
  detail TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS wake_history_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL);
+INSERT OR IGNORE INTO wake_history_state VALUES(1,0);
+CREATE TRIGGER IF NOT EXISTS wake_history_insert AFTER INSERT ON wake_jobs BEGIN UPDATE wake_history_state SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS wake_history_update AFTER UPDATE ON wake_jobs BEGIN UPDATE wake_history_state SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS wake_history_delete AFTER DELETE ON wake_jobs BEGIN UPDATE wake_history_state SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS wake_history_response_insert AFTER INSERT ON wake_responses BEGIN UPDATE wake_history_state SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS wake_history_response_update AFTER UPDATE ON wake_responses BEGIN UPDATE wake_history_state SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS wake_history_response_delete AFTER DELETE ON wake_responses BEGIN UPDATE wake_history_state SET revision=revision+1; END;
 CREATE INDEX IF NOT EXISTS wake_jobs_queue ON wake_jobs(phase,scheduled_at);
+CREATE INDEX IF NOT EXISTS wake_jobs_account ON wake_jobs(account_id);
 CREATE TABLE IF NOT EXISTS wake_cycles(
  account_id TEXT NOT NULL, binding TEXT NOT NULL, reason TEXT NOT NULL, cycle TEXT NOT NULL,
  job_id TEXT NOT NULL, PRIMARY KEY(account_id,binding,reason)
@@ -204,7 +216,10 @@ CREATE TABLE IF NOT EXISTS traffic_requests(
  account_id TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'running',created_at TEXT NOT NULL,updated_at TEXT NOT NULL,data TEXT NOT NULL,
  UNIQUE(bridge_instance,request_id)
 );
-CREATE INDEX IF NOT EXISTS traffic_requests_time ON traffic_requests(created_at DESC);
+CREATE INDEX IF NOT EXISTS traffic_requests_chronological ON traffic_requests(created_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS traffic_requests_request_id ON traffic_requests(request_id);
+CREATE INDEX IF NOT EXISTS traffic_requests_missing_metadata ON traffic_requests(id)
+ WHERE model='' AND caller='' AND project='' AND session='' AND account_id='';
 CREATE INDEX IF NOT EXISTS traffic_requests_trace ON traffic_requests(bridge_instance,trace_id);
 CREATE TABLE IF NOT EXISTS traffic_attempts(
  id TEXT PRIMARY KEY,bridge_instance TEXT NOT NULL,selection_id TEXT NOT NULL DEFAULT '',execution_id TEXT NOT NULL DEFAULT '',
@@ -215,3 +230,16 @@ CREATE INDEX IF NOT EXISTS traffic_attempts_selection ON traffic_attempts(bridge
 CREATE INDEX IF NOT EXISTS traffic_attempts_request ON traffic_attempts(request_id,created_at);
 CREATE INDEX IF NOT EXISTS traffic_attempts_trace ON traffic_attempts(bridge_instance,trace_id);
 CREATE TABLE IF NOT EXISTS traffic_operation_evidence(job_id TEXT PRIMARY KEY,kind TEXT NOT NULL,evidence TEXT NOT NULL,recorded_at TEXT NOT NULL);
+
+-- Only changes that affect the user request list invalidate its cached totals and facets.
+CREATE TABLE IF NOT EXISTS traffic_list_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL);
+INSERT OR IGNORE INTO traffic_list_state VALUES(1,0);
+CREATE TRIGGER IF NOT EXISTS traffic_requests_list_insert AFTER INSERT ON traffic_requests BEGIN UPDATE traffic_list_state SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS traffic_requests_list_update AFTER UPDATE ON traffic_requests BEGIN UPDATE traffic_list_state SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS traffic_requests_list_delete AFTER DELETE ON traffic_requests BEGIN UPDATE traffic_list_state SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS traffic_attempts_list_insert AFTER INSERT ON traffic_attempts BEGIN UPDATE traffic_list_state SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS traffic_attempts_list_update AFTER UPDATE ON traffic_attempts BEGIN UPDATE traffic_list_state SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS traffic_attempts_list_delete AFTER DELETE ON traffic_attempts BEGIN UPDATE traffic_list_state SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS routing_projects_list_insert AFTER INSERT ON routing_projects BEGIN UPDATE traffic_list_state SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS routing_projects_list_update AFTER UPDATE OF name ON routing_projects WHEN OLD.name!=NEW.name BEGIN UPDATE traffic_list_state SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS routing_projects_list_delete AFTER DELETE ON routing_projects BEGIN UPDATE traffic_list_state SET revision=revision+1; END;

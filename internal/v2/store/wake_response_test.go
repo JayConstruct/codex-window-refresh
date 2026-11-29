@@ -37,6 +37,10 @@ func TestWakeResponseIsDurableSanitizedAndDoesNotChangeUnknownProtection(t *test
 	if err != nil || len(page.Jobs) != 1 || page.Jobs[0].Response == nil {
 		t.Fatal(page, err)
 	}
+	overview, err := storage.Overview(ctx)
+	if err != nil || page.HistoryRevision == 0 || overview.WakeHistoryRevision != page.HistoryRevision {
+		t.Fatalf("overview/history revisions diverged: %d/%d, err=%v", overview.WakeHistoryRevision, page.HistoryRevision, err)
+	}
 	response.ErrorMessage = "late overwrite"
 	if err = storage.FinishWakeWithResponse(ctx, job.ID, "verifying", "", at.Add(time.Second), &response); err != nil {
 		t.Fatal(err)

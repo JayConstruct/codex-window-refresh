@@ -67,3 +67,30 @@ func TestTrafficAPIReadOnlyEmptyFiltersAndStaticAssets(t *testing.T) {
 		t.Fatal("read changed state or sent model", before, after, err)
 	}
 }
+
+func TestCompactPluginListLoadsResponseTextOnlyInDetail(t *testing.T) {
+	service, db, source := historyService(t)
+	if _, err := db.Exec(`INSERT INTO wake_jobs(id,account_id,auth_index,binding,reason,cycle,phase,scheduled_at,created_at,updated_at)
+ VALUES('job','account','idx','binding','manual','cycle','unknown','now','now','now');
+ INSERT INTO wake_responses VALUES('job','{"stage":"read","http_status":200,"error_message":"fixture_error","response_text":"fixture_body"}')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"type=list", "id=wake-job"} {
+		response := request(service, "GET", "/api/v2/traffic?kind=plugin&"+query, "", "")
+		var page store.TrafficPage
+		if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &page) != nil || len(page.Records) != 1 {
+			t.Fatal(response.Code, response.Body.String())
+		}
+		record := page.Records[0]
+		if record.Response == nil || record.Response.HTTPStatus != 200 || record.Stage != "read" || record.AttemptCount != 1 {
+			t.Fatal("lost response metadata", record)
+		}
+		if query == "type=list" && (strings.Contains(response.Body.String(), "fixture_error") || strings.Contains(response.Body.String(), "fixture_body") || page.Summary.Unknown != 1) {
+			t.Fatal("list must send counts and defer response text", page)
+		}
+		if query != "type=list" && (record.Response.ResponseText != "fixture_body" || record.Response.ErrorMessage != "fixture_error") {
+			t.Fatal("missing detail", record.Response)
+		}
+	}
+	assertNoWakeReadsOrSends(t, source)
+}

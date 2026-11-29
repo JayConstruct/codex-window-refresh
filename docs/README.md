@@ -17,6 +17,8 @@
 | [当前架构、构建与接口](development/architecture.md) | V2 已实现组件、API、资源预算与验证边界 |
 | [检查与发布](development/testing.md) | V1/V2 构建、测试归属、文档链接校验和发布流程 |
 | [调度台 UI 重构与设计稿](development/ui-redesign.md) | 页面结构、确认稿、真实数据口径及截图验证 |
+| [API Key 与项目目录组合分流设计](development/routing-rules-design.md) | 当前设计提案：调用方、项目、主备池、会话规则与规则中心 UI |
+| [基础账号池分流设计](development/api-key-pools-design.md) | 基础方案与交互原型；部分限制已由组合分流提案放开 |
 | [账号开关](development/account-controls.md) | CPA 状态修改边界、显示偏好与唤醒诊断 |
 | [账号模型目录](development/model-catalog.md) | 模型目录协议、身份校验与权限边界 |
 | [共享核心规则](development/core-architecture.md) | `internal/core` 领域模型；V1 运行时描述仅适用于 V1 |

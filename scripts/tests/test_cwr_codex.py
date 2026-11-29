@@ -27,7 +27,7 @@ class LauncherFixture(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.route_patch = mock.patch.object(launcher, "scheduling_route", side_effect=lambda args, *_:
-                                             (args.provider, CPA_URL))
+                                             (args.provider, CPA_URL, None))
         self.route_patch.start()
         self.addCleanup(self.route_patch.stop)
 
@@ -311,6 +311,55 @@ class AutomaticRouting(LauncherFixture):
         self.assertEqual(argv[-4:], ["--model", "chosen-model", "resume", "previous-session"])
         self.assertNotIn("obsolete_name", result.stdout)
 
+    def test_standard_cpa_model_catalog_is_allowed_in_auto_and_cpa_modes(self):
+        self.save(cpa_urls=[CPA_URL])
+        for active, mode in [("fixture_proxy", "auto"), ("fixture_proxy", "cpa"), ("openai", "cpa")]:
+            for catalog in [CPA_URL + "/models", CPA_URL + "/models/", "HTTP://127.0.0.1:8317/v1/models"]:
+                with self.subTest(active=active, mode=mode, catalog=catalog):
+                    config = {"model_provider": active, "model_providers": {"fixture_proxy": {
+                        "base_url": CPA_URL + "/", "model_catalog_url": catalog}}}
+                    result = self.launch("--mode", mode, config=config)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    argv = json.loads(result.stdout)
+                    self.assertIn('model_provider="fixture_proxy"', argv)
+                    self.assertIn('model_providers.fixture_proxy.base_url="' + CPA_URL + '"', argv)
+                    self.assertIn('model_providers.fixture_proxy.model_catalog_url="' + CPA_URL + '/models"', argv)
+                    self.assertTrue(any("X-CWR-Project=" in value for value in argv))
+        self.assertEqual(json.loads(self.settings.read_text()), {"cpa_urls": [CPA_URL]})
+
+    def test_other_model_catalog_destinations_are_rejected_with_specific_reason(self):
+        self.save(cpa_urls=[CPA_URL])
+        for catalog in ["https://api.openai.com/v1/models", "http://other.test/v1/models",
+                        "http://127.0.0.1:8318/v1/models", "https://127.0.0.1:8317/v1/models",
+                        "http://127.0.0.1:8317/models", CPA_URL + "/models/other", CPA_URL + "/other/models",
+                        CPA_URL + "/models?key=private-secret", CPA_URL + "/models#private-secret",
+                        "http://user:private-secret@127.0.0.1:8317/v1/models", CPA_URL + "/%6dodels"]:
+            config = {"model_provider": "fixture_proxy", "model_providers": {"fixture_proxy": {
+                "base_url": CPA_URL, "model_catalog_url": catalog}}}
+            with self.subTest(catalog=catalog):
+                result = self.launch(config=config)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), ["-C", str(self.root)])
+                for active in ["fixture_proxy", "openai"]:
+                    config["model_provider"] = active
+                    for provider in [[], ["--provider", "fixture_proxy"]]:
+                        result = self.launch("--mode", "cpa", *provider, config=config)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn("模型目录", result.stderr)
+                        self.assertNotIn("无法唯一确定", result.stderr)
+                        self.assertNotIn("private-secret", result.stderr)
+
+    def test_cpa_reports_no_matching_address_separately_from_ambiguous_providers(self):
+        self.save(cpa_urls=[CPA_URL])
+        result = self.launch("--mode", "cpa", config={"model_provider": "openai", "model_providers": {
+            "proxy": {"base_url": "http://127.0.0.1:8318/v1"}}})
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("未找到", result.stderr)
+        self.assertIn("--trust-cpa-url", result.stderr)
+        self.assertNotIn("无法唯一确定", result.stderr)
+
     def test_official_targets_unapproved_ports_and_paths_and_managed_routes_get_no_headers(self):
         self.save(cpa_urls=[CPA_URL])
         for provider, url, requirements in [
@@ -420,15 +469,22 @@ class AutomaticRouting(LauncherFixture):
         home = self.root / "codex-home"
         home.mkdir()
         config = home / "config.toml"
-        original = 'model_provider="openai"\n[model_providers.proxy]\nname="Fixture"\nbase_url="' + CPA_URL + '"\nwire_api="responses"\n'
+        original = ('model_provider="openai"\n[model_providers.proxy]\nname="Fixture"\nbase_url="' + CPA_URL +
+                    '"\nmodel_catalog_url="' + CPA_URL + '/models"\nwire_api="responses"\n')
         config.write_text(original)
         env = {**os.environ, "CODEX_HOME": str(home)}
         with mock.patch.dict(os.environ, env):
-            self.assertEqual(launcher.read_route(shutil.which("codex"), self.root, []), ("openai", None))
-            self.assertEqual(launcher.read_route(shutil.which("codex"), self.root, [], cpa_urls=[CPA_URL]), ("proxy", CPA_URL))
-            self.assertEqual(launcher.read_route(shutil.which("codex"), self.root, ["-c", 'model_provider="proxy"']), ("proxy", CPA_URL))
+            self.assertEqual(launcher.read_route(shutil.which("codex"), self.root, []), ("openai", None, None))
+            self.assertEqual(launcher.read_route(shutil.which("codex"), self.root, [], cpa_urls=[CPA_URL]),
+                             ("proxy", CPA_URL, CPA_URL + "/models"))
+            self.assertEqual(launcher.read_route(shutil.which("codex"), self.root, ["-c", 'model_provider="proxy"']),
+                             ("proxy", CPA_URL, CPA_URL + "/models"))
             with self.assertRaises(ValueError):
                 launcher.read_route(shutil.which("codex"), self.root, ["-c", 'model_provider="proxy"', "-c", 'model_providers.proxy.base_url="https://api.openai.com/v1"'])
+            with self.assertRaisesRegex(ValueError, "模型目录"):
+                launcher.read_route(shutil.which("codex"), self.root,
+                                    ["-c", 'model_providers.proxy.model_catalog_url="https://api.openai.com/v1/models"'],
+                                    cpa_urls=[CPA_URL])
         self.assertEqual(config.read_text(), original)
         self.assertFalse((home / "auth.json").exists())
 
@@ -437,6 +493,15 @@ class AutomaticRouting(LauncherFixture):
         captured = []
 
         class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                captured.append({name.lower(): value for name, value in self.headers.items()})
+                body = b'{"models":[]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def do_POST(self):
                 self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 captured.append({name.lower(): value for name, value in self.headers.items()})
@@ -462,7 +527,8 @@ class AutomaticRouting(LauncherFixture):
             home.mkdir()
             config = home / "config.toml"
             original = ('model_provider="proxy"\n[model_providers.proxy]\nname="Offline capture"\n'
-                        'base_url="' + url + '"\nwire_api="responses"\nenv_key="CWR_FIXTURE_CPA_KEY"\n'
+                        'base_url="' + url + '"\nmodel_catalog_url="' + url + '/models"\n'
+                        'wire_api="responses"\nenv_key="CWR_FIXTURE_CPA_KEY"\n'
                         'requires_openai_auth=false\nrequest_max_retries=0\nstream_max_retries=0\n')
             config.write_text(original)
             auth = home / "auth.json"
@@ -563,6 +629,19 @@ class WindowConnections(unittest.TestCase):
         terminal.send("official\n")
         self.assertEqual(terminal.finish(), 7, terminal.transcript())
         self.assertEqual(json.loads(record.read_text())["argv"][-2:], ["--model", "exec"])
+
+    def test_cpa_menu_choice_accepts_standard_model_catalog(self):
+        config = {"model_provider": "cliproxyapi", "model_providers": {"cliproxyapi": {
+            "base_url": CPA_URL, "model_catalog_url": CPA_URL + "/models"}}}
+        terminal, _, record = self.terminal("cpa-catalog", extra_env={"CWR_FIXTURE_CONFIG": json.dumps(config)})
+        terminal.until("选择连接")
+        terminal.send("2\n")
+        self.assertEqual(terminal.finish(), 7, terminal.transcript())
+        argv = json.loads(record.read_text())["argv"]
+        self.assertIn('model_provider="cliproxyapi"', argv)
+        self.assertIn('model_providers.cliproxyapi.model_catalog_url="' + CPA_URL + '/models"', argv)
+        self.assertTrue(any("X-CWR-Project=" in value for value in argv))
+        self.assertEqual(self.settings.read_bytes(), self.before)
 
     def test_saved_mode_is_menu_default_but_selection_does_not_change_it(self):
         self.settings.write_text(json.dumps({"mode": "cpa", "cpa_urls": [CPA_URL]}))

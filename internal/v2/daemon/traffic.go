@@ -51,6 +51,10 @@ func (s *Service) traffic(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 400, "invalid_traffic_filter")
 			return
 		}
+		if name == "type" && values[0] == "list" {
+			f.ListOnly = true
+			continue
+		}
 		if field, ok := fields[name]; ok {
 			*field = values[0]
 			continue

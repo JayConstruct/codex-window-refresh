@@ -26,6 +26,7 @@ extern const char *json_object_get_string(J *);
 extern int json_object_get_string_len(const J *);
 extern int json_object_get_type(const J *);
 extern int json_object_get_int(const J *);
+extern double json_object_get_double(const J *);
 /* Public iterator ABI, json-c 0.16 json_object_iterator.h. */
 struct json_object_iterator { const void *opaque_; };
 extern struct json_object_iterator json_object_iter_begin(J *);

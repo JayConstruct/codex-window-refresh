@@ -44,9 +44,10 @@ type WakeJob struct {
 }
 
 type WakeJobPage struct {
-	Jobs       []WakeJob `json:"jobs"`
-	Revision   uint64    `json:"view_revision"`
-	InstanceID string    `json:"instance_id,omitempty"`
+	Jobs            []WakeJob `json:"jobs"`
+	Revision        uint64    `json:"view_revision"`
+	HistoryRevision uint64    `json:"wake_history_revision"`
+	InstanceID      string    `json:"instance_id,omitempty"`
 }
 
 const wakeColumns = "id,account_id,auth_index,binding,reason,cycle,phase,error_code,hold_reason,scheduled_at,created_at,updated_at,query_job_id,query_gate,model,prompt,policy_revision,model_revision,verification_attempts,hold_until,next_check_at"
@@ -98,7 +99,8 @@ func (st *Store) WakeJobs(ctx context.Context, limit int) (WakeJobPage, error) {
 		return page, err
 	}
 	defer tx.Rollback()
-	if err = tx.QueryRowContext(ctx, "SELECT revision FROM view_state WHERE singleton=1").Scan(&page.Revision); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT revision,(SELECT revision FROM wake_history_state WHERE singleton=1)
+ FROM view_state WHERE singleton=1`).Scan(&page.Revision, &page.HistoryRevision); err != nil {
 		return page, err
 	}
 	rows, err := tx.QueryContext(ctx, "SELECT "+wakeColumns+" FROM wake_jobs ORDER BY updated_at DESC,id DESC LIMIT ?", limit)

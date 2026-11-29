@@ -287,7 +287,7 @@
     return {label: '正常', kind: 'available'};
   }
   const phaseNames = {queued: '等待查询', blocked: '等待 CPA', running: '查询中', completed: '查询完成', failed: '查询失败', cancelled: '已取消'};
-  const triggerNames = {manual_single: '手动单账号', manual_batch: '手动批量', periodic: '定期查询', five_hour_expiry: '5 小时到期', weekly_expiry: '周限额到期', initial_sync: '启动同步', wake_preflight: '唤醒前额度核对', wake_verification: '唤醒后窗口验证'};
+  const triggerNames = {manual_single: '手动单账号', manual_batch: '手动批量', periodic: '定期查询', standby_query: '备用账号额度查询', five_hour_expiry: '5 小时到期', weekly_expiry: '周限额到期', initial_sync: '启动同步', wake_preflight: '唤醒前额度核对', wake_verification: '唤醒后窗口验证'};
   const holdNames = {excluded_hours: '处于排除时段', automatic_query_disabled: '自动查询规则已关闭', inventory_unavailable: '等待 CPA 账号同步', bridge_unavailable: '等待 CPA 连接'};
   function queueText(query, now = Date.now()) {
     const trigger = triggerNames[query.trigger], parts = [query.phase === 'running' ? '查询中' : '等待查询'];
@@ -304,11 +304,12 @@
   }
   function displayedJobPhase(job) {
     if (!['running', 'queued', 'blocked'].includes(job.phase)) return job.phase;
-    const querying = Array.isArray(job.items) ? job.items.some(item => item.phase === 'running') : job.querying > 0;
+    const querying = job.counts ? job.counts.querying > 0 : Array.isArray(job.items) ? job.items.some(item => item.phase === 'running') : job.querying > 0;
     if (querying) return 'running';
     return jobWaiting(job) > 0 || timestamp(job.scheduled_at) > Date.now() || job.hold_reason ? 'queued' : job.phase;
   }
   function jobWaiting(job) {
+    if (job.counts) return job.counts.waiting;
     return Array.isArray(job.items) ? job.items.filter(item => item.phase === 'queued').length : job.waiting;
   }
   function configDraft(config) {
@@ -373,6 +374,7 @@
       daily_enabled: draft.daily, daily_window: draft.dailyWindow.trim(), daily_target: dailyTarget}};
   }
   function jobCounts(job) {
+    if (job.counts) return job.counts;
     if (Array.isArray(job.items)) return {total: job.items.length, completed: job.items.filter(item => item.phase === 'completed').length, failed: job.items.filter(item => item.phase === 'failed').length};
     return {total: job.total ?? job.total_items ?? 0, completed: job.completed ?? job.completed_items ?? 0, failed: job.failed ?? job.failed_items ?? 0};
   }
@@ -582,11 +584,25 @@
   function historyString(value, maximum = 256, required = false) {
     return value === undefined ? !required : typeof value === 'string' && value.length <= maximum && (!required || value.length > 0) && !/[\x00-\x1f\x7f]/.test(value);
   }
+  function validJobCounts(counts) {
+    return counts && ['total', 'completed', 'failed', 'querying', 'waiting'].every(k => Number.isSafeInteger(counts[k]) && counts[k] >= 0) &&
+      counts.completed + counts.failed + counts.querying + counts.waiting <= counts.total;
+  }
+  function validJobSummary(job) {
+    return validJobCounts(job) && historyString(job.id, 256, true) && Object.hasOwn(phaseNames, job.phase) &&
+      historyString(job.target) && historyString(job.error_code);
+  }
   function validateQueryJob(data, expectedID = '') {
     const invalid = () => { throw Object.assign(new Error('invalid_response'), {code: 'invalid_response'}); };
     if (!data || typeof data !== 'object' || Array.isArray(data) || !historyString(data.job_id, 256, true) || expectedID && data.job_id !== expectedID || !Object.hasOwn(phaseNames, data.phase) || !Array.isArray(data.items) || data.items.length > 10000) invalid();
     for (const name of ['account_id', 'error_code', 'hold_reason', 'trigger']) if (!historyString(data[name])) invalid();
     for (const name of ['scheduled_at', 'created_at', 'updated_at', 'started_at', 'finished_at']) if (!historyString(data[name], 64)) invalid();
+    if (data.item_page !== undefined) {
+      if (!validJobCounts(data.counts) || ![undefined, 'failed'].includes(data.item_status)) invalid();
+      const total = data.item_status === 'failed' ? data.counts.failed : data.counts.total;
+      if (!Number.isSafeInteger(data.item_page) || data.item_page < 1 || data.item_page > Math.max(1, Math.ceil(total / 20)) ||
+          data.items.length !== Math.max(0, Math.min(20, total - (data.item_page - 1) * 20))) invalid();
+    }
     for (const item of data.items) {
       if (!item || typeof item !== 'object' || Array.isArray(item) || !historyString(item.account_id, 256, true) || !Object.hasOwn(phaseNames, item.phase)) invalid();
       for (const name of ['error_code', 'hold_reason', 'trigger']) if (!historyString(item[name])) invalid();
@@ -687,6 +703,7 @@
   let savedWakeSettings = null, wakeBase = null, wakeLoading = false, wakePolling = false, wakeSaving = false, wakeConflict = false, wakeNeedsVerification = false, wakeSavingEnabled = null;
   const wakeStates = new Map(), wakeReads = new Set();
   let manualWake = newWakeState(''), wakeJobsLoading = false, wakeJobs = [], quickModelRead = null;
+  let wakeHistoryRevision = -1;
   let schedulingSaved = null, schedulingDirty = false, schedulingBusy = false, schedulingLoading = false, schedulingConflict = false, schedulingNeedsVerification = false;
   let schedulingRead = 0, schedulingPending = null, schedulingError = '', schedulingNotice = '';
   let routingProjects = [], routingProjectSerial = 0, routingSelectedProject = null, routingProjectText = '', routingEditSequence = 0, routingImportSequence = 0;
@@ -706,6 +723,7 @@
   const settingsFields = {automatic: 'settings-automatic', fiveHour: 'settings-five-hour', weekly: 'settings-weekly', interval: 'settings-interval', timezone: 'settings-timezone', delayMin: 'settings-delay-min', delayMax: 'settings-delay-max', excluded: 'settings-excluded'};
   const pending = new Map(), controllers = new Set(), queryBusy = new Set(), unresolved = new Map();
   const errorLimits = new Map();
+  let errorSequence = 0;
   const presentation = context.CWRPresentation;
   let selectedAccountID = '', recordsPage = 'users', overviewTaskData = null, overviewTaskLoading = false;
   let callerNames = Object.create(null), callerKeys = Object.create(null), callerNamesRead = 0, callerNamesSignature = '';
@@ -714,7 +732,7 @@
   let selectedBatchBusy = false;
   let taskOpenSequence = 0, navigationEpoch = 0, accountTaskSequence = 0, selectedAccountTasks = null, selectedAccountTasksError = false;
   const selectedAccounts = new Set();
-  const recordsPanel = context.CWRRecords?.mount({root: $('runtime-records-root'), request: (path, options) => api(path, options),
+  const recordsPanel = context.CWRRecords?.mount({root: $('runtime-records-root'), compactLists: () => overviewData?.capabilities?.compact_panel_reads, request: (path, options) => api(path, options),
     displayAccount, displayCaller, callerKeyInfo, callerIDs: () => Object.keys(callerKeys), onRenameCaller: openCallerNameDialog, hideRefresh: true, onTask: (id, kind) => openRecordedTask(id, kind), onViewAccount: id => openAccountDetail(id),
     onNavigate: page => { recordsPage = page; for (const button of document.querySelectorAll('[data-record-page]')) { const selected = button.dataset.recordPage === page; button.classList.toggle('active', selected); button.setAttribute('aria-selected', String(selected)); } }});
   const setText = (id, text) => { if ($(id)) setLiveText($(id), text); };
@@ -1121,7 +1139,7 @@
   function report(error) {
     feedback('error', message(error.code || error.message) + '。已显示的数据可能已过期。', 'error');
   }
-  function feedback(id, text, tone = 'info') { toasts.show(id, text, tone); applyDisplayPrivacy($(id)); }
+  function feedback(id, text, tone = 'info') { if (id === 'error') errorSequence++; toasts.show(id, text, tone); applyDisplayPrivacy($(id)); }
   function rememberFeedback(id, text) { toasts.dismiss(id, true); setText(id, text); $(id).hidden = true; }
   function notice(text, tone = 'success') { feedback('notice', text, tone); }
   function clearError() { toasts.dismiss('error', true); $('error').hidden = true; $('error').textContent = ''; }
@@ -1344,7 +1362,12 @@
       return false;
     } finally { if (current === generation) { wakeLoading = false; wakePolling = false; renderWakeSettings(); } }
   }
-  function ensureWakeSettings() { if (wakeSettingsSupported() && (!savedWakeSettings || savedWakeSettings.instance_id !== views.instance)) void reloadWakeSettings(); }
+  function wakeSettingsVisible() { return activePage === 'wake' || activePage === 'overview'; }
+  function wakeHistoryNeeded() {
+    // Account actions use recent jobs to guard active and unknown outcomes.
+    // Continue reconciling a known active job after navigating away.
+    return ['wake', 'accounts', 'overview'].includes(activePage) || wakeJobs.some(job => wakeActive({task: job}));
+  }
   async function saveWakeSettings(direct = false, checked = false) {
     if (!connected || !wakeSettingsSupported() || wakeLoading || wakeSaving || wakeNeedsVerification) { renderWakeSettings(); return; }
     const basis = direct ? savedWakeSettings : wakeBase;
@@ -1447,15 +1470,24 @@
     if (data.response && (['completed', 'truncated', 'close_failed'].some(name => data.response[name] !== undefined && typeof data.response[name] !== 'boolean') || ['http_status', 'bytes'].some(name => data.response[name] !== undefined && (!Number.isSafeInteger(data.response[name]) || data.response[name] < 0 || data.response[name] > (name === 'bytes' ? 1048576 : 599))))) throw Object.assign(new Error('invalid_response'), {code: 'invalid_response'});
     if (!historyString(data.job_id, 256, true) || ['account_id', 'reason', 'error_code', 'hold_reason'].some(name => !historyString(data[name])) || ['scheduled_at', 'created_at', 'updated_at', 'started_at', 'finished_at'].some(name => !historyString(data[name], 64))) throw Object.assign(new Error('invalid_response'), {code: 'invalid_response'});
   }
-  function acceptWakeTask(data, state = manualWake) {
+  function acceptWakeTask(data, state = [...wakeStates.values()].find(state => state.task?.job_id === data.job_id)) {
     validateWakeJob(data);
     if (data.instance_id !== views.instance) throw Object.assign(new Error('invalid_response'), {code: 'invalid_response'});
-    if (state.task?.job_id === data.job_id && state.task.instance_id === data.instance_id && Number.isSafeInteger(state.task.view_revision) && Number.isSafeInteger(data.view_revision) && data.view_revision < state.task.view_revision) return;
-    state.task = data; state.unconfirmed = false; state.unknown = data.phase === 'unknown';
+    const previous = [state?.task, wakeJobs.find(job => job.job_id === data.job_id)].filter(job => job?.job_id === data.job_id && job.instance_id === data.instance_id).sort((first, second) => second.view_revision - first.view_revision)[0];
+    if (previous && Number.isSafeInteger(previous.view_revision) && Number.isSafeInteger(data.view_revision) && data.view_revision < previous.view_revision) return previous;
+    const changed = !previous || previous.phase !== data.phase || previous.updated_at !== data.updated_at;
+    // History rows omit the response body. Keep details already read from the
+    // same durable job while reconciling every entry point by revision.
+    data = {...previous, ...data};
+    if (state) { state.task = data; state.unconfirmed = false; state.unknown = data.phase === 'unknown'; }
     if (state === manualWake && ['completed', 'skipped', 'failed', 'cancelled'].includes(data.phase)) $('wake-manual-consent').checked = false;
     wakeJobs = [data, ...wakeJobs.filter(job => job.job_id !== data.job_id)].slice(0, 20);
-    if (state !== manualWake) return;
-    feedback('wake-manual-message', state.unknown ? '唤醒结果未知，可能已消耗额度。不会重发；只能核实已有任务。' : data.phase === 'completed' ? '唤醒任务已完成；请以后台核实的额度和窗口状态为准。' : data.phase === 'skipped' ? '正常跳过此次唤醒：' + skippedReason(data) : data.phase === 'failed' ? '唤醒失败：' + message(data.error_code) : data.phase === 'cancelled' ? '唤醒任务已取消，未开始的工作不会继续发送。' : '任务已接受：' + wakePhases[data.phase] + '。页面只读取进度，不会再次提交模型请求。', state.unknown ? 'warning' : data.phase === 'failed' ? 'error' : data.phase === 'completed' ? 'success' : 'info');
+    // A task read can finish after this polling round's overview/accounts reads.
+    // Coalesce one catch-up round so completion and quota never wait for the
+    // next idle timer. Repeated observations of the same result stay quiet.
+    if (changed && !wakeActive({task: data}) && !state?.submitting && (data.view_revision > overviewData?.view_revision || data.view_revision > accountsViewRevision)) void refresh();
+    if (state === manualWake) feedback('wake-manual-message', state.unknown ? '唤醒结果未知，可能已消耗额度。不会重发；只能核实已有任务。' : data.phase === 'completed' ? '唤醒任务已完成；请以后台核实的额度和窗口状态为准。' : data.phase === 'skipped' ? '正常跳过此次唤醒：' + skippedReason(data) : data.phase === 'failed' ? '唤醒失败：' + message(data.error_code) : data.phase === 'cancelled' ? '唤醒任务已取消，未开始的工作不会继续发送。' : '任务已接受：' + wakePhases[data.phase] + '。页面只读取进度，不会再次提交模型请求。', state.unknown ? 'warning' : data.phase === 'failed' ? 'error' : data.phase === 'completed' ? 'success' : 'info');
+    return data;
   }
   async function readWakeJob(id = manualWake.task?.job_id) {
     if (!connected || !wakeExecutionSupported() || !id || wakeReads.has(id)) return;
@@ -1466,9 +1498,8 @@
       const data = await api('/wake-jobs?job_id=' + encodeURIComponent(id));
       if (current !== generation || !views.accept('wake-job:' + id, sequence, data)) return;
       validateWakeJob(data, id);
-      wakeJobs = [data, ...wakeJobs.filter(job => job.job_id !== id)].slice(0, 20);
-      if (state) acceptWakeTask(data, state);
-      else if (data.phase === 'unknown') feedback('wake-history-message', '该任务结果未知，可能已消耗额度。读取不会重发模型请求。', 'warning');
+      acceptWakeTask(data, state);
+      if (!state && data.phase === 'unknown') feedback('wake-history-message', '该任务结果未知，可能已消耗额度。读取不会重发模型请求。', 'warning');
     } catch (error) {
       if (current !== generation) return;
       if (state && [404, 410].includes(error.status)) { state.unknown = true; state.task = {...state.task, phase: 'unknown'}; if (state === manualWake) feedback('wake-manual-message', '无法核实原唤醒任务，可能已消耗额度。禁止重发或新建替代请求。', 'warning'); }
@@ -1483,8 +1514,9 @@
       if (current !== generation || !views.accept('wake-jobs', sequence, data)) return;
       if (!Array.isArray(data.jobs) || data.jobs.length > 20) throw Object.assign(new Error('invalid_response'), {code: 'invalid_response'});
       const ids = new Set(); for (const job of data.jobs) { validateWakeJob(job); if (ids.has(job.job_id)) throw Object.assign(new Error('invalid_response'), {code: 'invalid_response'}); ids.add(job.job_id); }
-      wakeJobs = data.jobs.map(job => ({...job, instance_id: data.instance_id, view_revision: data.view_revision}));
-      for (const state of wakeStates.values()) { const own = wakeJobs.find(job => job.job_id === state.task?.job_id); if (own) acceptWakeTask({...own, instance_id: data.instance_id, view_revision: data.view_revision}, state); }
+      const jobs = data.jobs.map(job => acceptWakeTask({...job, instance_id: data.instance_id, view_revision: data.view_revision}));
+      wakeJobs = jobs;
+      wakeHistoryRevision = data.wake_history_revision ?? -1;
       if (explicit) feedback('wake-history-message', '显示最近 ' + data.jobs.length + ' 条持久任务。刷新只读取状态，不发送模型请求。', 'success');
     } catch (error) { if (current === generation) feedback('wake-history-message', '读取唤醒历史失败：' + message(error.code), 'error'); }
     finally { if (current === generation) { wakeJobsLoading = false; renderManualWake(); } }
@@ -1513,6 +1545,7 @@
       if (data.account_id && data.account_id !== account) throw Object.assign(new Error('invalid_response'), {code: 'invalid_response'});
       acceptWakeTask({...data, phase: data.phase || 'queued', account_id: data.account_id || account, reason: data.reason || 'manual'}, state);
       views.barrier();
+      if (!wakeActive(state)) await refresh();
     } catch (error) {
       if (current !== generation) return;
       if (verify || ['network', 'timeout', 'invalid_response', 'write_unconfirmed', 'idempotency_conflict'].includes(error.code) || error.status >= 500 && error.code !== 'wake_unavailable') { state.unconfirmed = true; if (state === manualWake) feedback('wake-manual-message', '提交结果尚未确认，可能已消耗额度。不会自动重试；请显式核实同一任务，保留原标识与原账号。', 'warning'); }
@@ -1978,7 +2011,7 @@
     routingAccountsSequence++; routingAccountsLoading = false; routingAccountsBlocking = false; routingAccounts = null; routingKnownAccounts.clear(); clearTimeout(routingAccountTimer);
     routingObserved = []; routingObservedPage = 1;
     wakeConsentRequested = false;
-    wakeLoading = false; wakePolling = false; wakeSaving = false; wakeSavingEnabled = null; manualWake.submitting = false; manualWake.reading = false; wakeJobsLoading = false;
+    wakeLoading = false; wakePolling = false; wakeSaving = false; wakeSavingEnabled = null; manualWake.submitting = false; manualWake.reading = false; wakeJobsLoading = false; wakeHistoryRevision = -1;
     $('wake-settings-consent').checked = false; $('wake-overview-consent').checked = false; $('wake-manual-consent').checked = false;
     generationCatalogSequence++; generationCatalog = null; generationCatalogLoading = false; generationCatalogError = '';
     clearModelCatalog('wake'); clearModelCatalog('generation');
@@ -2140,27 +2173,32 @@
     if (activePage !== 'accounts') navigate('accounts');
     renderAccounts();
     if (connected) void loadAccountTasks(id);
-    if (connected && !accountsData.some(account => account.id === id) && !routingKnownAccounts.has(id)) {
-      const current = generation;
-      void api('/accounts?search=' + encodeURIComponent(id) + '&limit=100').then(data => {
-        if (current !== generation || selectedAccountID !== id) return;
-        const account = data.accounts?.find(item => item.id === id);
-        if (account) { routingKnownAccounts.set(id, account); renderAccountDetail(); }
-        else notice('当前账号清单中未找到此账号。', 'info');
-      }).catch(report);
-    }
+    if (connected) void loadSelectedAccount().catch(report);
     if (connected && !schedulingSaved && !schedulingLoading) void loadScheduling().then(renderAccountDetail).catch(report);
     if (connected && !resetData) void loadResetCards().then(renderAccountDetail).catch(report);
+  }
+  async function loadSelectedAccount() {
+    const id = selectedAccountID;
+    if (!connected || !id || accountsData.some(account => account.id === id)) return;
+    const current = generation, resource = 'account-detail:' + id, sequence = views.begin(resource);
+    const data = await api(overviewData?.capabilities?.compact_panel_reads ? '/accounts?account_id=' + encodeURIComponent(id) : '/accounts?search=' + encodeURIComponent(id) + '&limit=100');
+    if (current !== generation || selectedAccountID !== id || !views.accept(resource, sequence, data)) return;
+    if (!Array.isArray(data.accounts)) throw Object.assign(new Error('invalid_response'), {code: 'invalid_response'});
+    const account = data.accounts.find(item => item.id === id);
+    if (account) routingKnownAccounts.set(id, account);
+    else routingKnownAccounts.delete(id);
+    renderAccountDetail();
   }
   async function loadAccountTasks(id = selectedAccountID) {
     if (!connected || !id) return;
     const current = generation, sequence = ++accountTaskSequence, view = views.begin('account-tasks:' + id);
     try {
-      const data = await api('/task-history?search=' + encodeURIComponent(id) + '&limit=10');
+      const exact = overviewData?.capabilities?.compact_panel_reads;
+      const data = await api('/task-history?' + (exact ? 'account_id=' : 'search=') + encodeURIComponent(id) + '&limit=10');
       if (current !== generation || sequence !== accountTaskSequence || id !== selectedAccountID) return;
       validateTaskHistoryPage(data);
       if (!views.accept('account-tasks:' + id, view, data)) return;
-      selectedAccountTasks = data.records.filter(task => task.account_id === id); selectedAccountTasksError = false; renderAccountDetail();
+      selectedAccountTasks = exact ? data.records : data.records.filter(task => task.account_id === id); selectedAccountTasksError = false; renderAccountDetail();
     } catch (error) { if (current === generation && sequence === accountTaskSequence && id === selectedAccountID) { selectedAccountTasksError = true; renderAccountDetail(); } }
   }
   function renderAccountDetail() {
@@ -2252,7 +2290,7 @@
     const failed = Array.isArray(job.items) ? job.items.filter(result => ['failed', 'unknown'].includes(result.phase)) : [];
     if (failed.length) {
       const errors = element('details', 'task-results task-errors'); errors.dataset.renderKey = 'errors';
-      errors.append(element('summary', '', '逐账号错误详情 · ' + failed.length + ' 个账号'));
+      errors.append(element('summary', '', (job.item_page && counts.total > 20 ? '本页逐账号错误详情 · ' : '逐账号错误详情 · ') + failed.length + ' 个账号'));
       const id = job.job_id || job.id, limit = errorLimits.get(id) || 20;
       for (const result of failed.slice(0, limit)) errors.append(taskErrorDetails(result.error_code || 'quota_query_failed', {...job, phase: result.phase}, result.account_id));
       if (failed.length > limit) {
@@ -2265,14 +2303,30 @@
     if (detailed && Array.isArray(job.items)) {
       const details = element('details', 'task-results');
       details.dataset.renderKey = 'results';
-      details.append(element('summary', '', '逐账号结果 · ' + job.items.length + ' 个账号'));
+      const failedOnly = job.item_status === 'failed';
+      details.append(element('summary', '', failedOnly ? '失败账号 · ' + counts.failed + ' 个账号' : '逐账号结果 · ' + counts.total + ' 个账号'));
       for (const result of job.items.slice(0, 20)) {
         const row = element('p', 'task-description', (result.account_id || '账号') + ' · ' + (phaseNames[result.phase] || '状态未知') + (result.error_code ? ' · ' + message(result.error_code) : ''));
         if (['queued', 'running'].includes(result.phase)) row.append(queueAnnotation(result));
         else if (triggerNames[result.trigger]) row.append(element('small', 'task-description', ' · ' + triggerNames[result.trigger]));
         details.append(row);
       }
-      if (job.items.length > 20) details.append(element('small', 'muted', '仅展示前 20 个账号结果'));
+      if (job.item_page && (failedOnly || counts.total > 20 && counts.failed > 0)) {
+        const filter = element('button', 'text-button', failedOnly ? '查看全部账号' : '只看失败账号');
+        filter.type = 'button'; filter.disabled = !connected || historyDetailLoading;
+        filter.onclick = () => readHistoryDetail(false, 1, failedOnly ? '' : 'failed');
+        details.append(filter);
+      }
+      const pages = Math.ceil((failedOnly ? counts.failed : counts.total) / 20);
+      if (job.item_page && pages > 1) {
+        for (const [label, page] of [['上一页', job.item_page - 1], ['下一页', job.item_page + 1]]) {
+          const button = element('button', 'text-button', label);
+          button.type = 'button'; button.dataset.renderKey = label; button.disabled = !connected || historyDetailLoading || page < 1 || page > pages;
+          button.onclick = () => readHistoryDetail(false, page);
+          details.append(button);
+        }
+        details.append(element('small','muted','第 ' + job.item_page + ' / ' + pages + ' 页'));
+      } else if (job.items.length > 20) details.append(element('small', 'muted', '仅展示前 20 个账号结果'));
       item.append(details);
     } else if (detailed && (job.job_id || job.id)) {
       const button = element('button', 'task-open', job.error_code || job.failed ? '查看逐账号结果与错误详情' : '查看逐账号结果'); button.type = 'button'; button.disabled = !connected;
@@ -2306,7 +2360,7 @@
     const status = record.status || record.phase;
     if (status === 'skipped') return '正常跳过：' + skippedReason(record);
     if (record.type === 'query' && ['queued', 'blocked', 'running'].includes(status)) {
-      const querying = Array.isArray(record.items) ? record.items.filter(item => item.phase === 'running').length : record.querying;
+      const querying = record.counts ? record.counts.querying : Array.isArray(record.items) ? record.items.filter(item => item.phase === 'running').length : record.querying;
       const waiting = jobWaiting(record), parts = [];
       if (Number.isSafeInteger(querying) && querying >= 0) parts.push('执行中 ' + querying);
       if (Number.isSafeInteger(waiting) && waiting >= 0) parts.push('排队中 ' + waiting);
@@ -2318,7 +2372,8 @@
     if (record.error_code) return message(record.error_code);
     if (record.hold_reason) return holdNames[record.hold_reason] || wakeHoldText(record.hold_reason);
     if (status === 'unknown') return '执行结果待核实，禁止重发';
-    if (record.type === 'query' && Number.isSafeInteger(record.total) && record.total > 0 && Number.isSafeInteger(record.completed) && Number.isSafeInteger(record.failed)) return record.completed + ' 成功 / ' + record.failed + ' 失败';
+    const counts = record.counts || record;
+    if (record.type === 'query' && Number.isSafeInteger(counts.total) && counts.total > 0 && Number.isSafeInteger(counts.completed) && Number.isSafeInteger(counts.failed)) return counts.completed + ' 成功 / ' + counts.failed + ' 失败';
     if (status === 'completed') return record.type === 'wake' ? '后台记录执行完成' : '额度查询已完成';
     if (status === 'skipped') return '后台已跳过，查看详情';
     if (status === 'cancelled') return '后台已取消';
@@ -2429,18 +2484,19 @@
       historyError = error.status === 404 ? '当前接入层尚未提供任务记录接口，请升级并重启 CPA 接入层' : message(error.code);
     } finally { if (current === generation && sequence === historySequence) { historyLoading = false; historyPolling = false; renderHistory(); } }
   }
-  async function readHistoryDetail(background = false) {
+  async function readHistoryDetail(background = false, page = historyJob?.item_page || 1, status = historyJob?.item_status || '') {
     const record = historySelected;
     if (!connected || !record) return;
     const current = generation, sequence = ++historyDetailSequence, resource = 'history-detail:' + record.id, view = views.begin(resource);
     historyDetailLoading = !background || !historyJob; historyDetailPolling = true; renderHistoryDetail();
     try {
-      const data = await api((record.type === 'wake' ? '/wake-jobs' : '/jobs') + '?job_id=' + encodeURIComponent(record.job_id));
+      const data = await api(record.type === 'wake' ? '/wake-jobs?job_id=' + encodeURIComponent(record.job_id) : jobDetailPath(record.job_id, page, status));
       if (current !== generation || sequence !== historyDetailSequence || historySelected?.id !== record.id) return;
       if (record.type === 'wake') validateWakeJob(data, record.job_id); else validateQueryJob(data, record.job_id);
       if (data.instance_id !== views.instance || historySelected.instance_id && historySelected.instance_id !== data.instance_id) throw Object.assign(new Error('invalid_response'), {code: 'invalid_response'});
       if (!views.accept(resource, view, data)) return;
-      historyJob = data; historyDetailError = '';
+      historyJob = record.type === 'wake' ? acceptWakeTask(data) : data; historyDetailError = '';
+      if (record.type === 'wake') renderManualWake();
     } catch (error) { if (current === generation && sequence === historyDetailSequence && error.code !== 'stale') historyDetailError = message(error.code); }
     finally { if (current === generation && sequence === historyDetailSequence) { historyDetailLoading = false; historyDetailPolling = false; renderHistoryDetail(); } }
   }
@@ -2480,15 +2536,18 @@
     $('history-copy-fallback').hidden = false; $('history-copy-value').value = record.job_id;
     $('history-copy-value').focus(); $('history-copy-value').select();
   }
+  function jobDetailPath(id, page = 1, status = '') {
+    return '/jobs?job_id=' + encodeURIComponent(id) + (overviewData?.capabilities?.compact_panel_reads ? '&page=' + page + (status === 'failed' ? '&status=failed' : '') : '');
+  }
   async function openJob(id) {
     if (!connected) return;
-    const current = generation, resource = 'job:' + id, sequence = views.begin(resource), opener = document.activeElement, openSequence = ++taskOpenSequence, navigation = navigationEpoch;
+    const current = generation, resource = (overviewData?.capabilities?.compact_panel_reads ? 'job-open:' : 'job:') + id, sequence = views.begin(resource), opener = document.activeElement, openSequence = ++taskOpenSequence, navigation = navigationEpoch;
     try {
-      const job = await api('/jobs?job_id=' + encodeURIComponent(id));
+      const job = await api(jobDetailPath(id));
       if (current !== generation || openSequence !== taskOpenSequence || navigation !== navigationEpoch) return;
       validateQueryJob(job, id);
       if (job.instance_id !== views.instance || !views.accept(resource, sequence, job)) return;
-      pending.set(id, job);
+      if (job.view_revision >= (pending.get(id)?.view_revision ?? 0)) pending.set(id, job);
       recordsPage = 'tasks'; navigate('history');
       selectHistory({...job, id: 'query:' + id, type: 'query', source: ['manual_single', 'manual_batch'].includes(job.trigger) ? 'manual' : job.trigger ? 'automatic' : '', status: displayedJobPhase(job)}, job, opener);
     } catch (error) { if (current === generation || error.code === 'unauthorized') report(error); }
@@ -2505,6 +2564,7 @@
       const job = await api('/wake-jobs?job_id=' + encodeURIComponent(id));
       if (current !== generation || openSequence !== taskOpenSequence || navigation !== navigationEpoch || job.instance_id !== views.instance) return;
       validateWakeJob(job, id);
+      acceptWakeTask(job); renderManualWake();
       const record = {job_id: id, account_id: job.account_id, type: 'wake', source: job.reason === 'manual' ? 'manual' : 'automatic', trigger: job.reason, phase: job.phase, status: ['checking', 'prepared', 'sending', 'verifying'].includes(job.phase) ? 'running' : job.phase, created_at: job.created_at, updated_at: job.updated_at, model: job.model || '', error_code: job.error_code, hold_reason: job.hold_reason};
       recordsPage = 'tasks'; navigate('history', false); selectHistory({...record, id: 'wake:' + id, instance_id: views.instance, view_revision: job.view_revision || 0}, job);
     } catch (error) { if (current === generation) report(error); }
@@ -2563,7 +2623,6 @@
     recordsPage = 'tasks';
     navigate('history', false);
     selectHistory({...record, id: record.type + ':' + record.job_id, instance_id: views.instance, view_revision: overviewTaskData?.view_revision ?? 0});
-    void readHistoryDetail();
   }
   function openTaskFilter(status = '', account = '') {
     recordsPage = 'tasks'; historyFilters.status = status; historyFilters.page = 1;
@@ -2578,6 +2637,8 @@
       if (current !== generation) return;
       validateTaskHistoryPage(data);
       if (!views.accept('overview-tasks', sequence, data)) return;
+      for (const record of data.records) if (record.type === 'wake') acceptWakeTask({...record, reason: record.trigger, instance_id: data.instance_id, view_revision: data.view_revision});
+      renderManualWake();
       overviewTaskData = data; renderDashboard(); renderAccountDetail();
     } catch (error) { if (current === generation && error.code !== 'stale' && activePage === 'overview') setText('metric-running-detail', '任务记录暂不可用，保留上次状态'); }
     finally { if (current === generation) overviewTaskLoading = false; }
@@ -2740,7 +2801,7 @@
     const data = await api('/overview');
     if (current !== generation || !views.accept('overview', sequence, data)) return null;
     if (!data.capabilities?.quota_query && !data.read_only) throw Object.assign(new Error('invalid_response'), {code: 'invalid_response'});
-    if (previous && previous !== data.instance_id) { cursor = ''; nextCursor = ''; previousCursors = []; pageStart = 0; accountsRevision = -1; accountsViewRevision = -1; pending.clear(); resetHistory(); void refreshCallerNames(); }
+    if (previous && previous !== data.instance_id) { cursor = ''; nextCursor = ''; previousCursors = []; pageStart = 0; accountsRevision = -1; accountsViewRevision = -1; pending.clear(); wakeJobs = []; wakeHistoryRevision = -1; resetHistory(); void refreshCallerNames(); }
     overviewData = data;
     if (savedSettings && savedSettings.instance_id !== data.instance_id) {
       if (draftDirty()) settingsConflict = true;
@@ -2766,7 +2827,43 @@
     if (data.query_settings && settingsSupported()) applySettings({...data.query_settings, instance_id: data.instance_id, view_revision: data.view_revision});
     renderOverview(); return data;
   }
+  async function pollJobSummaries() {
+    const current = generation;
+    const tracked = [...pending].filter(([,job]) => !['completed','failed','cancelled'].includes(job.phase));
+    const fresh = new Map([...(overviewData.dashboard?.recent_jobs || []), ...(overviewData.dashboard?.active_jobs || [])].map(job => [job.id, job]));
+    function accept(id, ticket, job, envelope) {
+      if (current !== generation || !views.accept('job:' + id, ticket, envelope) || envelope.view_revision < (pending.get(id)?.view_revision ?? 0)) return;
+      if (!job) { pending.delete(id); return; }
+      pending.set(id, {...job, job_id: id, account_id: job.target, instance_id: envelope.instance_id, view_revision: envelope.view_revision});
+      if (job.phase === 'failed') notice('查询任务已结束：' + message(job.error_code || 'quota_query_failed'), 'error');
+    }
+    const missing = [];
+    for (const [id] of tracked) {
+      const ticket = views.begin('job:' + id), job = fresh.get(id);
+      if (validJobSummary(job)) accept(id, ticket, job, overviewData);
+      else missing.push([id, ticket]);
+    }
+    // The management bridge accepts up to 256 bytes per query parameter.
+    // Seven durable 32-character IDs fit in one read.
+    async function readBatch(batch) {
+      const ids = batch.map(([id]) => id);
+      const data = await api('/jobs?kind=summaries&job_id=' + encodeURIComponent(ids.join(',')));
+      if (current !== generation) return;
+      if (data.instance_id !== views.instance || !Number.isSafeInteger(data.view_revision) || data.view_revision < 0 || !Array.isArray(data.jobs) || data.jobs.some(job => !validJobSummary(job) || !ids.includes(job.id))) throw Object.assign(new Error('invalid_response'), {code:'invalid_response'});
+      const jobs = new Map(data.jobs.map(job => [job.id, job]));
+      if (jobs.size !== data.jobs.length) throw Object.assign(new Error('invalid_response'), {code:'invalid_response'});
+      for (const [id, ticket] of batch) accept(id, ticket, jobs.get(id), data);
+    }
+    const batches = [];
+    for (let offset = 0; offset < missing.length; offset += 7) batches.push(readBatch(missing.slice(offset, offset + 7)));
+    const results = await Promise.allSettled(batches);
+    if (current !== generation) return;
+    renderTasks();
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+  }
   async function pollJobs() {
+    if (overviewData?.capabilities?.compact_panel_reads) return pollJobSummaries();
     const failures = [];
     for (const [id, previous] of [...pending]) {
       if (['completed', 'failed', 'cancelled'].includes(previous.phase)) continue;
@@ -2787,13 +2884,16 @@
   async function refresh(forceAccounts = false) {
     if (!connected) return;
     if (refreshing) { refreshQueued = true; refreshForceQueued ||= forceAccounts; return; }
-    const current = generation; refreshing = true;
+    const current = generation, errorAtStart = errorSequence; refreshing = true;
     try {
       do {
         forceAccounts ||= refreshForceQueued; refreshQueued = false; refreshForceQueued = false;
+        const errorAtRead = forceAccounts ? errorSequence : errorAtStart;
         const data = await overview();
-        if (current !== generation || !data) return;
+        if (current !== generation) return;
+        if (!data) { if (refreshQueued && connected) continue; return; }
         const failures = [], reads = [];
+        const needsConfig = (saved, revision) => forceAccounts || saved?.instance_id !== data.instance_id || saved.revision !== revision;
         const read = action => reads.push(Promise.resolve().then(() => {
           if (current === generation && connected) return action();
         }).catch(error => {
@@ -2802,21 +2902,25 @@
         }));
         read(() => refreshConfirmedStatuses(!forceAccounts));
         if (!updatingAccounts && (forceAccounts || data.accounts_revision !== accountsRevision || data.view_revision !== accountsViewRevision)) {
-          read(() => accounts(forceAccounts || !cursor, data.accounts_revision, !forceAccounts && !syncing));
-        }
+          read(async () => { await accounts(forceAccounts || !cursor, data.accounts_revision, !forceAccounts && !syncing); if (activePage === 'accounts') await loadSelectedAccount(); });
+        } else if (activePage === 'accounts') read(loadSelectedAccount);
         read(pollJobs);
         if (forceAccounts && activePage === 'keys') read(() => refreshCallerNames(true));
-        if (['overview', 'accounts'].includes(activePage)) read(loadOverviewTasks);
+        read(loadOverviewTasks);
         if (activePage === 'accounts' && selectedAccountID) read(() => loadAccountTasks());
-        if (['overview', 'scheduling', 'cards'].includes(activePage)) { read(() => loadScheduling()); if (activePage === 'cards') read(() => loadResetCards()); if (activePage === 'scheduling' && !routingAccountsLoading) read(() => loadRoutingAccounts(false, true)); }
+        // Scheduling and cards also display live observations outside the config revision.
+        if (['scheduling', 'cards'].includes(activePage) || (activePage === 'overview' && needsConfig(schedulingSaved, data.scheduling_revision))) read(() => loadScheduling());
+        if (activePage === 'cards') read(() => loadResetCards());
+        if (activePage === 'scheduling' && !routingAccountsLoading) read(() => loadRoutingAccounts(false, true));
         if (activePage === 'history') {
           if (recordsPage === 'tasks') {
             if (!historyPolling) read(() => loadHistory(true));
             if (historySelected && !historyDetailPolling) read(() => readHistoryDetail(true));
           } else read(() => recordsPanel?.refresh());
         }
-        if (wakeSettingsSupported()) read(() => reloadWakeSettings());
-        if (activePage === 'wake') { read(() => loadWakeJobs()); if (!savedModelSettings) read(() => reloadModelSettings()); }
+        if (wakeSettingsSupported() && wakeSettingsVisible() && needsConfig(savedWakeSettings, data.wake_settings_revision)) read(() => reloadWakeSettings());
+        if (wakeExecutionSupported() && wakeHistoryNeeded() && (forceAccounts || wakeHistoryRevision !== data.wake_history_revision)) read(() => loadWakeJobs());
+        if (activePage === 'wake' && !savedModelSettings) read(() => reloadModelSettings());
         for (const state of wakeStates.values()) if (state.task?.job_id && (wakeActive(state) || state.unknown)) read(() => readWakeJob(state.task.job_id));
         if (activePage === 'models') { ensureGenerationAccounts(); read(() => reloadModelSettings()); read(() => pollGeneration()); }
         await Promise.all(reads);
@@ -2825,7 +2929,7 @@
         setText('auto-status', failures.length ? '部分数据待更新 · 自动重试' : '数据自动更新');
         setData($('auto-status'), 'state', failures.length ? 'degraded' : 'online');
         setConnection('独立后台已连接 · 页面自动更新');
-        if (failures.length) report(failures[0]); else clearError();
+        if (failures.length) report(failures[0]); else if (errorSequence === errorAtRead) clearError();
         forceAccounts = false;
       } while (refreshQueued && current === generation && connected);
     } catch (error) {
@@ -2840,7 +2944,7 @@
   function monitor(current) {
     clearTimeout(pollTimer);
     if (current !== generation || !connected || refreshing) return;
-    const active = [...wakeStates.values()].some(state => wakeActive(state)) || recentJobs().some(job => !['completed', 'failed', 'cancelled'].includes(job.phase));
+    const active = [...wakeStates.values()].some(state => wakeActive(state)) || wakeJobs.some(job => wakeActive({task: job})) || overviewTaskData?.status_counts.running > 0 || overviewTaskData?.status_counts.queued > 0 || recentJobs().some(job => !['completed', 'failed', 'cancelled'].includes(job.phase));
     pollTimer = setTimeout(async () => {
       if (current !== generation || !connected) return;
       await refresh();
@@ -2860,20 +2964,23 @@
       setConnection('独立后台已连接 · 页面自动更新'); setText('auto-status', '数据自动更新'); setData($('auto-status'), 'state', 'online'); controls();
       void refreshCallerNames();
       scheduleClock();
-      await refreshConfirmedStatuses();
+      await Promise.all([refreshConfirmedStatuses(), accounts(true)]);
       if (current !== generation) return;
-      await accounts(true);
+      const reads = [loadOverviewTasks()];
+      if (wakeSettingsSupported() && wakeSettingsVisible()) reads.push(reloadWakeSettings());
+      if (['overview', 'scheduling', 'cards'].includes(activePage)) reads.push(loadScheduling());
+      if (activePage === 'cards') reads.push(loadResetCards());
+      if (activePage === 'scheduling') reads.push(loadRoutingAccounts());
+      if (wakeExecutionSupported() && wakeHistoryNeeded()) reads.push(loadWakeJobs());
+      const results = await Promise.allSettled(reads);
       if (current !== generation) return;
-      if (wakeSettingsSupported()) await reloadWakeSettings();
-      if (['overview', 'accounts'].includes(activePage)) await loadOverviewTasks();
-      if (['overview', 'scheduling', 'cards'].includes(activePage)) await loadScheduling();
-      if (activePage === 'cards') await loadResetCards();
-      if (activePage === 'scheduling') await loadRoutingAccounts();
-      if (activePage === 'wake') await loadWakeJobs();
       if (activePage === 'history') { if (recordsPage === 'tasks') await loadHistory(); else { recordsPanel?.setContext({connected, instanceId: views.instance || '', displayAccount}); recordsPanel?.show(recordsPage); } }
       if (activePage === 'query' && settingsSupported() && !savedSettings) await reloadSettings();
       if (activePage === 'models') { ensureGenerationAccounts(); await reloadModelSettings(); await pollGeneration(); }
-      clearError(); monitor(current);
+      if (current !== generation) return;
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure) report(failure.reason); else clearError();
+      monitor(current);
     } catch (error) {
       if (current !== generation) { if (error.code === 'unauthorized') report(error); return; }
       if (current === generation && connected) { report(error); monitor(current); }
@@ -2932,7 +3039,7 @@
     finally { if (current === generation) { syncing = false; controls(); } }
   }
 
-  const schedulingNumbers = {quota_max_age_seconds: 'routing-age', session_ttl_seconds: 'routing-session', max_inflight: 'routing-cap'};
+  const schedulingNumbers = {standby_query_percent: 'routing-standby', early_switch_percent: 'routing-switch', quota_max_age_seconds: 'routing-age', session_ttl_seconds: 'routing-session', max_inflight: 'routing-cap'};
   const cardNumbers = {expiry_seconds: 'cards-expiry', force_before_seconds: 'cards-force', min_used_percent: 'cards-used'};
   function routingEditable() { return connected && schedulingSaved?.instance_id === views.instance && !schedulingBusy && !schedulingLoading; }
   function syncRoutingProjectText() {
@@ -3190,6 +3297,9 @@
       if (!Number.isSafeInteger(n) || n < min || n > max) schedulingInvalid(id, title + '须为 ' + min + '–' + max + ' 的整数。');
       return n;
     };
+    c.standby_query_percent = number('routing-standby', '开始查询备用账号的剩余百分比', 0, 100);
+    c.early_switch_percent = number('routing-switch', '提前换号的剩余百分比', 0, 100);
+    if (c.early_switch_percent > c.standby_query_percent) schedulingInvalid('routing-standby', '备用查询阈值须大于或等于提前换号阈值。');
     c.max_inflight = number('routing-cap', '单账号并发上限', 1, 128);
     c.quota_max_age_seconds = number('routing-age', '额度有效时间（秒）', 5, 3600);
     c.session_ttl_seconds = number('routing-session', '会话空闲失效时间（秒）', 1, 86400);
@@ -3415,6 +3525,7 @@
 
   function navigate(name, loadSettings = true, callerID = '') {
     if (!Object.hasOwn(pages, name)) return;
+    const changedPage = activePage !== name;
     navigationEpoch++; activePage = name;
     const automation = ['query', 'wake', 'cards', 'models'].includes(name);
     document.body.dataset.page = name;
@@ -3442,9 +3553,10 @@
     if (name === 'cards' && connected) { void loadScheduling().catch(report); void loadResetCards().catch(report); }
     if (name === 'query' && loadSettings && connected && settingsSupported() && (!savedSettings || savedSettings.instance_id !== views.instance)) void reloadSettings();
     if (name === 'models' && loadSettings && connected) { ensureGenerationAccounts(); void reloadModelSettings(); void pollGeneration(); }
-    if (name === 'wake' && loadSettings && connected) { ensureWakeSettings(); void loadWakeJobs(); if (!savedModelSettings) void reloadModelSettings(); }
+    if (name === 'wake' && loadSettings && connected) { void reloadWakeSettings(); void loadWakeJobs(); if (!savedModelSettings) void reloadModelSettings(); }
     if (name === 'history') showRecordsPage(recordsPage, loadSettings, callerID);
     if (name === 'keys' && connected) void refreshCallerNames(true);
+    if (changedPage && connected && ['overview', 'accounts'].includes(name)) void refresh();
     renderAccountDetail(); renderRuleSummaries();
   }
   function showRecordsPage(page, load = true, callerID = '') {
@@ -3508,7 +3620,7 @@
   };
   $('refresh').onclick = () => {
     if (activePage !== 'history') return refresh(true);
-    if (recordsPage !== 'tasks') return Promise.all([recordsPanel?.refresh(), refreshCallerNames(true)]);
+    if (recordsPage !== 'tasks') return Promise.all([recordsPanel?.refresh(true), refreshCallerNames(true)]);
     void loadHistory(); if (historySelected && !historyDetailLoading) void readHistoryDetail();
   }; $('sync').onclick = syncInventory;
   if ($('routing-project-search')) $('routing-project-search').oninput = renderRoutingProjects;

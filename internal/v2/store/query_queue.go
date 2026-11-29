@@ -102,19 +102,24 @@ func finishQueryJobs(ctx context.Context, tx *sql.Tx, at time.Time) error {
 }
 
 func cancelDisabledQueries(ctx context.Context, tx *sql.Tx, config policy.QueryConfig) error {
+	routing, err := readScheduling(ctx, tx)
+	if err != nil {
+		return err
+	}
+	standby := routing.Config.Enabled && routing.Config.EarlySwitchPercent > 0
 	if _, err := tx.ExecContext(ctx, `WITH enabled(kind) AS (
- SELECT 'periodic' WHERE ? UNION ALL SELECT 'five_hour_expiry' WHERE ? UNION ALL SELECT 'weekly_expiry' WHERE ? UNION ALL SELECT 'initial_sync' WHERE ?)
+ SELECT 'periodic' WHERE ? UNION ALL SELECT 'five_hour_expiry' WHERE ? UNION ALL SELECT 'weekly_expiry' WHERE ? UNION ALL SELECT 'initial_sync' WHERE ? UNION ALL SELECT 'standby_query' WHERE ?)
  UPDATE query_plans SET trigger=(SELECT t.kind FROM query_timers t JOIN enabled e ON e.kind=t.kind
  WHERE t.job_id=query_plans.job_id AND t.phase IN ('queued','running','blocked')
  ORDER BY CASE t.kind WHEN 'weekly_expiry' THEN 0 WHEN 'five_hour_expiry' THEN 1 WHEN 'periodic' THEN 2 ELSE 3 END LIMIT 1)
  WHERE automatic=1 AND trigger NOT IN (SELECT kind FROM enabled)
  AND EXISTS(SELECT 1 FROM job_items i WHERE i.job_id=query_plans.job_id AND i.phase='queued')
- AND EXISTS(SELECT 1 FROM query_timers t JOIN enabled e ON e.kind=t.kind WHERE t.job_id=query_plans.job_id AND t.phase IN ('queued','running','blocked'))`, config.Automatic, config.FiveHour, config.Weekly, config.Enabled("initial_sync")); err != nil {
+ AND EXISTS(SELECT 1 FROM query_timers t JOIN enabled e ON e.kind=t.kind WHERE t.job_id=query_plans.job_id AND t.phase IN ('queued','running','blocked'))`, config.Automatic, config.FiveHour, config.Weekly, config.Enabled("initial_sync"), standby); err != nil {
 		return err
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE job_items SET phase='cancelled',error_code='automatic_query_disabled'
  WHERE phase='queued' AND job_id IN(SELECT job_id FROM query_plans WHERE automatic=1 AND
- ((trigger='periodic' AND ?=0) OR (trigger='five_hour_expiry' AND ?=0) OR (trigger='weekly_expiry' AND ?=0) OR (trigger='initial_sync' AND ?=0)))`, config.Automatic, config.FiveHour, config.Weekly, config.Enabled("initial_sync"))
+ ((trigger='periodic' AND ?=0) OR (trigger='five_hour_expiry' AND ?=0) OR (trigger='weekly_expiry' AND ?=0) OR (trigger='initial_sync' AND ?=0) OR (trigger='standby_query' AND ?=0)))`, config.Automatic, config.FiveHour, config.Weekly, config.Enabled("initial_sync"), standby)
 	if err != nil {
 		return err
 	}
@@ -150,7 +155,7 @@ func (st *Store) ClaimAt(ctx context.Context, at time.Time) (Run, error) {
  LEFT JOIN query_plans p ON p.job_id=j.id
  WHERE i.phase='queued' AND j.phase='running' AND a.status!='removed' AND COALESCE(q.scheduled_at,j.created_at)<=?
  AND (COALESCE(p.automatic,0)=0 OR (?=1 AND
- ((p.trigger='periodic' AND ?=1) OR (p.trigger='five_hour_expiry' AND ?=1) OR (p.trigger='weekly_expiry' AND ?=1) OR (p.trigger='initial_sync' AND ?=1))))
+ ((p.trigger='periodic' AND ?=1) OR (p.trigger='five_hour_expiry' AND ?=1) OR (p.trigger='weekly_expiry' AND ?=1) OR (p.trigger='initial_sync' AND ?=1) OR (p.trigger='standby_query' AND a.status='available' AND NOT EXISTS(SELECT 1 FROM reset_attempts r WHERE r.account_id=a.id AND r.binding=b.binding AND r.phase IN ('sending','unknown','verifying'))))))
  AND NOT EXISTS(SELECT 1 FROM query_runs r WHERE r.account_id=i.account_id AND r.phase='running')
  ORDER BY CASE WHEN COALESCE(p.trigger,'manual_single') IN ('manual_single','wake_preflight','wake_verification') THEN 0 ELSE 1 END,COALESCE(q.scheduled_at,j.created_at),j.created_at,i.account_id LIMIT 1`, queryStamp(at), settings.Config.Allowed(at), settings.Config.Automatic, settings.Config.FiveHour, settings.Config.Weekly, settings.Config.Enabled("initial_sync")).Scan(&run.Account.ID, &run.Account.AuthIndex, &run.Account.Status, &run.Account.Binding)
 		if errors.Is(err, sql.ErrNoRows) {

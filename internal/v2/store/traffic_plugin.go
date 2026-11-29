@@ -9,7 +9,7 @@ import (
 
 // Existing persisted operations are exposed with their actual evidence level.
 // A worker starting is not proof that a remote server received a request.
-func pluginTraffic(ctx context.Context, tx *sql.Tx) ([]TrafficRecord, error) {
+func pluginTraffic(ctx context.Context, tx *sql.Tx, listOnly bool) ([]TrafficRecord, error) {
 	result := []TrafficRecord{}
 	rows, err := tx.QueryContext(ctx, `SELECT r.id,r.account_id,r.phase,r.started_at,COALESCE(group_concat(DISTINCT i.job_id),''),COALESCE(group_concat(DISTINCT p.trigger),''),COALESCE(max(i.error_code),''),COALESCE(max(j.updated_at),'')
  FROM query_runs r LEFT JOIN job_items i ON i.run_id=r.id LEFT JOIN query_plans p ON p.job_id=i.job_id LEFT JOIN jobs j ON j.id=i.job_id GROUP BY r.id ORDER BY r.started_at DESC LIMIT 10000`)
@@ -66,7 +66,11 @@ func pluginTraffic(ctx context.Context, tx *sql.Tx) ([]TrafficRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err = tx.QueryContext(ctx, `SELECT w.id,w.account_id,w.reason,w.phase,w.created_at,w.updated_at,w.model,w.policy_revision,w.model_revision,w.query_job_id,COALESCE(r.detail,''),COALESCE(e.evidence,'') FROM wake_jobs w LEFT JOIN wake_responses r ON r.job_id=w.id LEFT JOIN traffic_operation_evidence e ON e.job_id=w.id ORDER BY w.created_at DESC LIMIT 10000`)
+	responseDetail := "COALESCE(r.detail,'')"
+	if listOnly {
+		responseDetail = "CASE WHEN json_valid(r.detail) THEN json_remove(r.detail,'$.response_text','$.error_message') ELSE '' END"
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT w.id,w.account_id,w.reason,w.phase,w.created_at,w.updated_at,w.model,w.policy_revision,w.model_revision,w.query_job_id,`+responseDetail+`,COALESCE(e.evidence,'') FROM wake_jobs w LEFT JOIN wake_responses r ON r.job_id=w.id LEFT JOIN traffic_operation_evidence e ON e.job_id=w.id ORDER BY w.created_at DESC LIMIT 10000`)
 	if err != nil {
 		return nil, err
 	}

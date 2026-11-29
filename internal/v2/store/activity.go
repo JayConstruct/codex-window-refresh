@@ -34,12 +34,15 @@ type ActivitySummary struct {
 	BaselineComplete bool `json:"baseline_complete"`
 }
 type Overview struct {
-	Revision         uint64          `json:"view_revision"`
-	AccountsRevision uint64          `json:"accounts_revision"`
-	Activity         ActivitySummary `json:"activity"`
-	Inventory        InventoryStatus `json:"inventory"`
-	Dashboard        Dashboard       `json:"dashboard"`
-	QuerySettings    QuerySettings   `json:"query_settings"`
+	Revision             uint64          `json:"view_revision"`
+	AccountsRevision     uint64          `json:"accounts_revision"`
+	WakeSettingsRevision uint64          `json:"wake_settings_revision"`
+	WakeHistoryRevision  uint64          `json:"wake_history_revision"`
+	SchedulingRevision   uint64          `json:"scheduling_revision"`
+	Activity             ActivitySummary `json:"activity"`
+	Inventory            InventoryStatus `json:"inventory"`
+	Dashboard            Dashboard       `json:"dashboard"`
+	QuerySettings        QuerySettings   `json:"query_settings"`
 }
 
 const cursorSQL = "SELECT bridge_instance,host_process,sequence,loss_epoch,status,reason,connected,connection_error,last_seen FROM event_state WHERE singleton=1"
@@ -63,7 +66,11 @@ func (s *Store) Overview(ctx context.Context) (Overview, error) {
 		return o, err
 	}
 	defer tx.Rollback()
-	if err = tx.QueryRowContext(ctx, "SELECT revision,accounts_revision FROM view_state WHERE singleton=1").Scan(&o.Revision, &o.AccountsRevision); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT revision, accounts_revision,
+ COALESCE((SELECT revision FROM wake_settings WHERE singleton=1),0),
+ (SELECT revision FROM wake_history_state WHERE singleton=1),
+ COALESCE((SELECT revision FROM scheduling_settings WHERE singleton=1),0)
+ FROM view_state WHERE singleton=1`).Scan(&o.Revision, &o.AccountsRevision, &o.WakeSettingsRevision, &o.WakeHistoryRevision, &o.SchedulingRevision); err != nil {
 		return o, err
 	}
 	o.Activity.EventCursor, err = readCursor(tx.QueryRowContext(ctx, cursorSQL))
@@ -120,6 +127,10 @@ func validateBatch(b events.Batch) error {
 		case "started", "account_selected", "completed", "traffic":
 			if !validTraffic(e.Traffic) {
 				return errors.New("invalid_traffic_event")
+			}
+		case "standby_query":
+			if !ValidID(e.AccountID) || !ValidID(e.Binding) || !ValidID(e.SourceBinding) || e.AccountID == e.RequestID {
+				return errors.New("invalid_standby_query")
 			}
 		case "project_observed":
 			if !policy.DirectoryProject.MatchString(e.Project) || len(e.ProjectName) > 256 {
@@ -222,6 +233,8 @@ func (s *Store) ApplyEvents(ctx context.Context, b events.Batch) (uint64, error)
 			}
 			if e.Kind == "traffic" {
 				err = nil
+			} else if e.Kind == "standby_query" {
+				err = applyStandbyQuery(ctx, tx, e, time.Now().UTC())
 			} else if e.Kind == "project_observed" {
 				err = applyProject(ctx, tx, e)
 			} else if e.Kind == "quota_observed" {

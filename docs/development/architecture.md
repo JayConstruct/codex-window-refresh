@@ -2,7 +2,7 @@
 
 新版网页采用浅色运行总览与侧栏布局，账号查询、全池筛选、任务历史及 CPA 同步连接实际后台。源码已接入批量随机延迟、定期及窗口到期额度查询、模型与短句池配置、手动候选生成和 Codex 模型唤醒；自动查询及自动唤醒默认关闭。模型唤醒与可编辑生成提示词自 rc.8 提供，rc.7 不包含。界面、数据口径和验证方法见 [V2 网页面板](../user/panel.md)。
 
-当前后台、客户端安装包与接入层为 v0.2.0-rc.36，数据库为 schema 12。已实现独立后台及 C 原生接入层，并有本地假宿主端到端测试；曾以空账号 CPA 隔离实例验证注册与管理转发，尚未完成真实账号查询或模型请求验收。当前部署步骤见 [安装指南](../user/install.md)，总体目标见 [重建设计](design.md)，接口约束见 [实施契约](contracts.md)。
+当前后台、客户端安装包与接入层为 v0.2.0-rc.40，数据库为 schema 12。已实现独立后台及 C 原生接入层，并有本地假宿主端到端测试；曾以空账号 CPA 隔离实例验证注册与管理转发，尚未完成真实账号查询或模型请求验收。当前部署步骤见 [安装指南](../user/install.md)，总体目标见 [重建设计](design.md)，接口约束见 [实施契约](contracts.md)。
 
 ## 已实现
 
@@ -140,10 +140,17 @@ curl --unix-socket /absolute/private/run/daemon.sock http://localhost/healthz
 | `POST /api/v2/prompt-generations` | `/v0/management/codex-window-refresh/v2/prompt-generations` | 手动确认后的指定账号候选生成，须携带幂等标识 |
 | `GET /api/v2/prompt-generations?job_id=...` | 同前缀及查询参数 | 查询生成结果，不重发模型请求 |
 | `GET /api/v2/jobs?job_id=...` | 同前缀及查询参数 | 查询持久结果 |
+| `GET /api/v2/jobs?job_id=...&page=2` | 同前缀及查询参数 | 逐账号结果每页 20 条，`counts` 始终覆盖整个任务。可加 `status=failed` 单独翻阅失败账号 |
+| `GET /api/v2/jobs?kind=summaries&job_id=id1,id2` | 同前缀及查询参数 | 按指定任务 ID 返回进度摘要，已清理的任务省略 |
+| `GET /api/v2/accounts?account_id=...`、`GET /api/v2/task-history?account_id=...` | 同前缀及查询参数 | 精确读取账号或相关历史。账号响应的 `total` 为 0 或 1。任务历史包含该账号参与的批量查询 |
 | `GET /api/v2/accounts?after=...&limit=100&revision=...` | 同前缀及查询参数 | 按 ID 分页，校验账号视图版本 |
 | `GET /api/v2/account-models?account_id=...` | 同前缀及查询参数 | 只读核实指定账号的已注册模型，返回账号 ID、provider 和模型列表 |
 
 概览、查询任务和账号响应包含 `instance_id` 与 `view_revision`；唤醒详情包含 `instance_id`，唤醒列表还包含 `view_revision`。账号列表另返回 `accounts_revision` 和 `next_after`；首屏可以不传修订，后续页必须原样带回 `accounts_revision`。账号绑定或额度变化返回 `409 view_changed`，客户端重新从首屏加载；任务进度或活动事件变化不使账号分页失效。
+
+后台在概览中提供 `capabilities.compact_panel_reads` 时，面板复用概览中的任务进度，只对缺少的任务分组读取摘要。每组最多 7 个 32 字符的任务 ID，符合接入层单个参数 256 字节的上限。旧后台继续使用原有查询方式。
+
+概览在同一读事务内返回 `wake_settings_revision`、`scheduling_revision` 和 `wake_history_revision`。前两项对应配置接口的 `revision`，第三项对应唤醒列表的 `wake_history_revision`，覆盖任务及其响应证据的增删改。页面只在同一后台实例内比较修订，读取失败后继续重试。旧后台省略这些字段时，页面按需轮询。调度页和重置卡页还会读取实时观测数据，这些数据可以独立于配置修订变化。
 
 创建任务必须携带 `Idempotency-Key`，正文为：
 
@@ -175,6 +182,8 @@ curl --unix-socket /absolute/private/run/daemon.sock http://localhost/healthz
 `GET /api/v2/traffic` 及对应 CPA 管理路径支持 `kind=users|plugin|analysis`，列表和聚合支持 `search/project/caller/account/model/status/session/from/to/page/limit`，详情使用 `id`（兼容 `request_id`）。响应含 `instance_id`、`view_revision`、`coverage`、真实统计、分页和可选详情；未报告的耗时/用量是 JSON null。筛选账号和分流原因匹配请求内任何实际执行尝试。账号、项目、调用方及会话聚合各最多 32 项，每行最多 32 个账号；`aggregation_limited` 和 `facets_limited` 指明裁剪，避免超过接入层 2 MiB 响应预算。聚合汇总保持完整保留范围口径。
 
 插件调用视图目前由持久查询运行、唤醒响应、候选生成和重置卡操作派生，不能重建旧版本没有采集的网络尝试。新唤醒在授权发送的同一事务保存规则版本、绑定/额度/活动检查结论、查询证据时间及适用的容量缺口；不将后来的额度状态冒充发送时快照。查询共享运行只展示一次，并可关联多个任务。
+
+面板给用户请求和插件调用列表加上 `type=list`，只取当前页、筛选选项及总计。分流矩阵由分析页读取，插件响应正文由详情读取。用户请求按时间和 ID 稳定分页。后台缓存最近一组筛选条件的总计和选项，翻页可以复用。迟到的用量、重试、项目名称变更和保留期清理都会使对应缓存失效。涉及尝试或自由文本的筛选首次读取时仍需核对候选请求。
 
 请求及尝试上限为 50000/100000，达到上限保留安全活动链路并暴露流量缺口。历史维护沿用每轮 256 条的清理事务，逻辑请求按历史保留期和终态预算清理，孤立尝试一小时后可清理；无完成证据不会因保留时间被宣称成功。当前覆盖依赖宿主相应生命周期、选号和用量事件，空清单或模拟测试不代表真实业务观测已经完整。
 

@@ -91,5 +91,12 @@ export function trafficFixture(url, identity) {
   const records=all.filter(record=>matches(record,query));Object.assign(base,aggregate(records));
   base.facets={projects:[...new Map(records.filter(r=>r.project).map(r=>[r.project,{id:r.project,name:r.project_name}])).values()],callers:[...new Set(records.map(r=>r.caller).filter(Boolean))],accounts:[...new Set(records.flatMap(r=>[r.account_id,...(r.attempts||[]).map(a=>a.account_id)]).filter(Boolean))],models:[...new Set(records.map(r=>r.model).filter(Boolean))]};
   base.total=records.length;const limit=Math.min(100,Math.max(1,Number(query.get('limit')||(kind==='plugin'?6:7)))),pages=Math.max(1,Math.ceil(records.length/limit));base.limit=limit;base.page=Math.min(pages,Math.max(1,Number(query.get('page')||1)));base.records=records.slice((base.page-1)*limit,base.page*limit).map(record=>{const copy=structuredClone(record);delete copy.attempts;return copy;});
+  if (kind !== 'analysis' && query.get('type') === 'list') {
+    for (const field of ['projects', 'accounts', 'reasons', 'callers', 'sessions']) base[field] = [];
+    for (const record of base.records) if (record.response) {
+      delete record.response.response_text;
+      delete record.response.error_message;
+    }
+  }
   return base;
 }

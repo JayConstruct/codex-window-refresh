@@ -19,6 +19,7 @@ import (
 var ErrTrafficFilter = errors.New("invalid_traffic_filter")
 
 type TrafficFilter struct {
+	ListOnly                                                                     bool
 	Kind, ID, Search, Project, Caller, Account, Model, Status, From, To, Session string
 	Page, Limit                                                                  int
 }
@@ -192,7 +193,7 @@ func markTrafficUnknown(ctx context.Context, tx *sql.Tx) error {
 func trafficText(s string) bool { return len(s) <= 256 && !strings.ContainsFunc(s, unicode.IsControl) }
 func trafficReason(s string) string {
 	switch s {
-	case "session_affinity", "parent_affinity", "project_preference", "quota_load", "failover", "pinned", "host_selected", "scheduler_busy", "account_unavailable", "available_pool":
+	case "early_switch", "session_affinity", "parent_affinity", "project_preference", "quota_load", "failover", "pinned", "host_selected", "scheduler_busy", "account_unavailable", "available_pool":
 		return s
 	}
 	return "unknown"
@@ -559,13 +560,16 @@ func trafficMatches(r TrafficRecord, f TrafficFilter) bool {
 	if f.To != "" && r.CreatedAt >= f.To {
 		return false
 	}
+	if f.Search == "" {
+		return true
+	}
 	values := []string{r.RequestID, r.Project, r.ProjectName, r.Caller, r.Session, r.Model, r.AccountID, r.Reason}
 	for _, a := range r.Attempts {
 		if a.Executed {
 			values = append(values, a.AccountID, a.Reason)
 		}
 	}
-	return f.Search == "" || strings.Contains(strings.ToLower(strings.Join(values, " ")), strings.ToLower(f.Search))
+	return strings.Contains(strings.ToLower(strings.Join(values, " ")), strings.ToLower(f.Search))
 }
 func normalizeTrafficFilter(f TrafficFilter) (TrafficFilter, error) {
 	if f.Kind == "" {
@@ -635,12 +639,18 @@ func (s *Store) Traffic(ctx context.Context, f TrafficFilter) (TrafficPage, erro
 
 	var records []TrafficRecord
 	if f.Kind == "plugin" {
-		records, err = pluginTraffic(ctx, tx)
+		records, err = pluginTraffic(ctx, tx, f.ListOnly && f.ID == "")
 	} else {
-		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM traffic_requests r WHERE NOT ("+userTrafficEvidenceSQL+")").Scan(&p.Coverage.UnclassifiedRequests); err != nil {
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM traffic_requests r WHERE "+missingTrafficMetadataSQL+" AND NOT "+linkedTrafficAttemptSQL).Scan(&p.Coverage.UnclassifiedRequests); err != nil {
 			return p, err
 		}
-		records, err = readUserTraffic(ctx, tx)
+		if f.ListOnly && f.ID == "" && f.Kind == "users" {
+			if err = s.userTrafficList(ctx, tx, f, &p); err != nil {
+				return p, err
+			}
+			return p, tx.Commit()
+		}
+		records, err = readUserTraffic(ctx, tx, f.ID, nil)
 	}
 	if err != nil {
 		return p, err
@@ -663,6 +673,19 @@ func (s *Store) Traffic(ctx context.Context, f TrafficFilter) (TrafficPage, erro
 	if f.ID != "" {
 		if p.Record == nil {
 			return p, ErrNotFound
+		}
+		return p, tx.Commit()
+	}
+	if f.ListOnly && f.Kind == "plugin" {
+		list := trafficListMetadata{}
+		for _, r := range p.Records {
+			list.add(r)
+		}
+		list.finish(&p)
+		start, end := trafficPageRange(&p)
+		p.Records = p.Records[start:end]
+		for i := range p.Records {
+			p.Records[i].Attempts = nil
 		}
 		return p, tx.Commit()
 	}
@@ -830,11 +853,29 @@ func (s *Store) Traffic(ctx context.Context, f TrafficFilter) (TrafficPage, erro
 // Old daemons persisted catalog completions as empty requests. Keep those rows
 // intact, but require request metadata or an exactly linked selection/execution
 // before including them in user history, details, facets, or analysis.
-const userTrafficEvidenceSQL = `r.model!='' OR r.caller!='' OR r.project!='' OR r.session!='' OR r.account_id!=''
- OR EXISTS(SELECT 1 FROM traffic_attempts a WHERE a.request_id=r.id)`
+const missingTrafficMetadataSQL = `r.model='' AND r.caller='' AND r.project='' AND r.session='' AND r.account_id=''`
+const linkedTrafficAttemptSQL = `EXISTS(SELECT 1 FROM traffic_attempts a WHERE a.request_id=r.id)`
+const userTrafficEvidenceSQL = "NOT (" + missingTrafficMetadataSQL + ") OR " + linkedTrafficAttemptSQL
 
-func readUserTraffic(ctx context.Context, tx *sql.Tx) ([]TrafficRecord, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT r.id,r.data,COALESCE(p.name,'') FROM traffic_requests r LEFT JOIN routing_projects p ON p.project=r.project WHERE ("+userTrafficEvidenceSQL+") ORDER BY r.created_at DESC,r.id DESC LIMIT 50000")
+func readUserTraffic(ctx context.Context, tx *sql.Tx, detailID string, pageIDs []string) ([]TrafficRecord, error) {
+	query := "SELECT r.id,r.data FROM traffic_requests r WHERE (" + userTrafficEvidenceSQL + ")"
+	order := " ORDER BY r.created_at DESC,r.id DESC"
+	var args []any
+	if pageIDs != nil {
+		if len(pageIDs) == 0 {
+			return []TrafficRecord{}, nil
+		}
+		query += " AND r.id IN (SELECT value FROM json_each(?))" + order
+		args = []any{mustTrafficJSON(pageIDs)}
+	} else if detailID == "" {
+		query += order + " LIMIT 50000"
+	} else {
+		// Raw request IDs can recur across bridge instances. Preserve the
+		// newest matching visible request, as in the ordered history.
+		query += " AND (r.id=? OR r.request_id=?)" + order + " LIMIT 1"
+		args = []any{detailID, detailID}
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -843,8 +884,8 @@ func readUserTraffic(ctx context.Context, tx *sql.Tx) ([]TrafficRecord, error) {
 	currentAccounts := map[string]string{}
 	currentDecisions := map[string]TrafficAttempt{}
 	for rows.Next() {
-		var id, raw, name string
-		if err = rows.Scan(&id, &raw, &name); err != nil {
+		var id, raw string
+		if err = rows.Scan(&id, &raw); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -853,7 +894,6 @@ func readUserTraffic(ctx context.Context, tx *sql.Tx) ([]TrafficRecord, error) {
 			rows.Close()
 			return nil, err
 		}
-		r.ProjectName = name
 		r.Attempts = []TrafficAttempt{}
 		if r.Status == "running" && r.AccountID != "" {
 			currentAccounts[id] = r.AccountID
@@ -866,7 +906,21 @@ func readUserTraffic(ctx context.Context, tx *sql.Tx) ([]TrafficRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err = tx.QueryContext(ctx, "SELECT request_id,data FROM traffic_attempts WHERE request_id!='' ORDER BY created_at,id")
+	if len(records) == 0 {
+		return records, nil
+	}
+	query = "SELECT request_id,data FROM traffic_attempts WHERE "
+	args = nil
+	if pageIDs != nil {
+		query += "request_id IN (SELECT value FROM json_each(?))"
+		args = []any{mustTrafficJSON(pageIDs)}
+	} else if detailID == "" {
+		query += "request_id!=''"
+	} else {
+		query += "request_id=?"
+		args = []any{records[0].ID}
+	}
+	rows, err = tx.QueryContext(ctx, query+" ORDER BY created_at,id", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -924,7 +978,22 @@ func readUserTraffic(ctx context.Context, tx *sql.Tx) ([]TrafficRecord, error) {
 		return nil, err
 	}
 	projectNames := map[string]string{}
-	nameRows, nameErr := tx.QueryContext(ctx, "SELECT project,name FROM routing_projects")
+	query = "SELECT project,name FROM routing_projects"
+	args = nil
+	if pageIDs != nil {
+		projects := make([]string, 0, len(records))
+		for _, r := range records {
+			if r.Project != "" {
+				projects = append(projects, r.Project)
+			}
+		}
+		query += " WHERE project IN (SELECT value FROM json_each(?))"
+		args = []any{mustTrafficJSON(projects)}
+	} else if detailID != "" {
+		query += " WHERE project=?"
+		args = []any{records[0].Project}
+	}
+	nameRows, nameErr := tx.QueryContext(ctx, query, args...)
 	if nameErr != nil {
 		return nil, nameErr
 	}

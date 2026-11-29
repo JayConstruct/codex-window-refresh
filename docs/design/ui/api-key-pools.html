@@ -1,0 +1,339 @@
+<style>
+#cwr-key-pools {
+  --cwr-bg:light-dark(#faf9f5,#151412); --cwr-surface:light-dark(#f4f2ed,#211e1a);
+  --cwr-raised:light-dark(#eeece5,#2c2823); --cwr-text:light-dark(#2d2a26,#f6f4f1);
+  --cwr-muted:light-dark(#716a62,#c0b8ad); --cwr-line:light-dark(#e2dfd7,#403a33);
+  --cwr-primary:light-dark(#2d2a26,#e8e2d9); --cwr-on-primary:light-dark(#fff,#211e1a);
+  --cwr-green:light-dark(#087955,#75d7af); --cwr-amber:light-dark(#95600d,#f0be65);
+  --cwr-red:light-dark(#a43f30,#f1b0a6);
+  color:var(--cwr-text); background:var(--cwr-bg); font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  width:100%; min-width:0; text-align:left;
+}
+#cwr-key-pools * {box-sizing:border-box;}
+#cwr-key-pools [hidden] {display:none!important;}
+#cwr-key-pools h1,#cwr-key-pools h2,#cwr-key-pools h3,#cwr-key-pools p {margin:0;}
+#cwr-key-pools h1 {font-size:26px;font-weight:650;letter-spacing:-.5px;}
+#cwr-key-pools h2 {font-size:18px;font-weight:600;}
+#cwr-key-pools h3 {font-size:15px;font-weight:600;}
+#cwr-key-pools button,#cwr-key-pools input,#cwr-key-pools select {font:inherit;}
+#cwr-key-pools button {color:inherit;}
+#cwr-key-pools button:disabled {opacity:.5;cursor:not-allowed;}
+#cwr-key-pools :is(button,input,select):focus-visible {outline:2px solid var(--cwr-green);outline-offset:3px;}
+#cwr-key-pools .cwr-chrome {display:flex;align-items:center;gap:22px;padding:18px 24px;border-bottom:1px solid var(--cwr-line);flex-wrap:wrap;}
+#cwr-key-pools .cwr-brand {font-size:18px;font-weight:650;display:flex;align-items:center;gap:10px;white-space:nowrap;}
+#cwr-key-pools .cwr-logo {display:grid;place-items:center;width:28px;height:28px;background:var(--cwr-primary);color:var(--cwr-on-primary);border-radius:7px;font-size:15px;}
+#cwr-key-pools .cwr-nav {display:flex;align-items:center;gap:20px;color:var(--cwr-muted);font-size:13px;flex-wrap:wrap;}
+#cwr-key-pools .cwr-nav [aria-current] {color:var(--cwr-text);font-weight:600;}
+#cwr-key-pools .cwr-example {font-size:12px;color:var(--cwr-muted);margin-left:auto;margin-right:70px;}
+#cwr-key-pools .cwr-main {padding:24px;}
+#cwr-key-pools .cwr-heading {display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:16px;}
+#cwr-key-pools .cwr-heading p {color:var(--cwr-muted);margin-top:3px;font-size:13px;}
+#cwr-key-pools .cwr-button {display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:8px 13px;min-height:38px;border:1px solid var(--cwr-line);border-radius:8px;background:var(--cwr-bg);white-space:nowrap;}
+#cwr-key-pools .cwr-button:hover:not(:disabled) {background:var(--cwr-raised);}
+#cwr-key-pools .cwr-button.cwr-primary {background:var(--cwr-primary);border-color:var(--cwr-primary);color:var(--cwr-on-primary);}
+#cwr-key-pools .cwr-button.cwr-small {min-height:30px;padding:4px 9px;font-size:12px;}
+#cwr-key-pools .cwr-link {background:none;border:0;padding:5px 0;color:var(--cwr-text);font-size:12px;text-decoration:underline;text-underline-offset:3px;}
+#cwr-key-pools .cwr-top-tabs {display:flex;gap:22px;border-bottom:1px solid var(--cwr-line);margin-bottom:18px;}
+#cwr-key-pools .cwr-top-tabs button {background:none;border:0;border-bottom:2px solid transparent;border-radius:0;padding:9px 0 12px;color:var(--cwr-muted);}
+#cwr-key-pools .cwr-top-tabs [aria-pressed=true] {border-bottom-color:var(--cwr-text);color:var(--cwr-text);font-weight:600;}
+#cwr-key-pools .cwr-rule {display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 16px;background:var(--cwr-surface);border:1px solid var(--cwr-line);border-radius:9px;margin-bottom:18px;flex-wrap:wrap;}
+#cwr-key-pools .cwr-switch-label {display:flex;align-items:center;gap:10px;font-weight:500;}
+#cwr-key-pools input[type=checkbox] {width:17px;height:17px;min-height:17px;margin:0;accent-color:var(--cwr-green);flex-shrink:0;}
+#cwr-key-pools .cwr-rule-copy {display:flex;align-items:center;gap:18px;flex-wrap:wrap;}
+#cwr-key-pools .cwr-muted {color:var(--cwr-muted);font-size:12px;}
+#cwr-key-pools .cwr-state {font-size:12px;display:inline-flex;align-items:center;gap:6px;}
+#cwr-key-pools .cwr-state:before {content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0;}
+#cwr-key-pools .cwr-good {color:var(--cwr-green);}
+#cwr-key-pools .cwr-warning {color:var(--cwr-amber);}
+#cwr-key-pools .cwr-error {color:var(--cwr-red);}
+#cwr-key-pools .cwr-layout {display:grid;grid-template-columns:210px minmax(0,1fr);gap:16px;align-items:start;}
+#cwr-key-pools .cwr-sidebar {border:1px solid var(--cwr-line);border-radius:9px;background:var(--cwr-surface);overflow:hidden;}
+#cwr-key-pools .cwr-side-head {display:flex;align-items:center;justify-content:space-between;padding:13px 14px;border-bottom:1px solid var(--cwr-line);}
+#cwr-key-pools .cwr-pool-list {padding:7px;display:grid;gap:4px;}
+#cwr-key-pools .cwr-pool {display:block;text-align:left;width:100%;border:1px solid transparent;background:none;border-radius:7px;padding:12px;}
+#cwr-key-pools .cwr-pool[aria-pressed=true] {background:var(--cwr-raised);border-color:var(--cwr-line);}
+#cwr-key-pools .cwr-pool-name {display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:600;}
+#cwr-key-pools .cwr-pool p {margin-top:5px;font-size:12px;color:var(--cwr-muted);}
+#cwr-key-pools .cwr-pool.cwr-unassigned {border-top:1px solid var(--cwr-line);border-radius:0;margin-top:5px;}
+#cwr-key-pools .cwr-pill {font-size:11px;font-weight:400;padding:1px 6px;border:1px solid var(--cwr-line);border-radius:10px;white-space:nowrap;}
+#cwr-key-pools .cwr-detail {min-width:0;background:var(--cwr-surface);border:1px solid var(--cwr-line);border-radius:9px;}
+#cwr-key-pools .cwr-detail-header {padding:18px 18px 0;}
+#cwr-key-pools .cwr-detail-title {display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;}
+#cwr-key-pools .cwr-name {border:1px solid transparent;background:none;color:var(--cwr-text);padding:3px 0;font-size:20px;font-weight:600;width:200px;max-width:100%;border-radius:4px;}
+#cwr-key-pools .cwr-name:hover {border-bottom-color:var(--cwr-line);}
+#cwr-key-pools .cwr-detail-title label {font-size:12px;}
+#cwr-key-pools .cwr-subtabs {display:flex;gap:20px;border-bottom:1px solid var(--cwr-line);margin-top:15px;}
+#cwr-key-pools .cwr-subtabs button {background:none;border:0;border-bottom:2px solid transparent;border-radius:0;padding:9px 2px 10px;font-size:13px;color:var(--cwr-muted);}
+#cwr-key-pools .cwr-subtabs [aria-pressed=true] {border-bottom-color:var(--cwr-text);color:var(--cwr-text);font-weight:600;}
+#cwr-key-pools .cwr-count {margin-left:6px;font-size:12px;color:var(--cwr-muted);font-weight:400;}
+#cwr-key-pools .cwr-toolbar {display:flex;gap:10px;padding:16px 18px 10px;}
+#cwr-key-pools .cwr-search {min-width:0;width:100%;height:36px;border:1px solid var(--cwr-line);border-radius:7px;padding:7px 10px;background:var(--cwr-bg);color:var(--cwr-text);font-size:13px;}
+#cwr-key-pools .cwr-data {padding:0 18px;}
+#cwr-key-pools .cwr-columns,#cwr-key-pools .cwr-data-row {display:grid;grid-template-columns:minmax(140px,1.35fr) minmax(100px,1fr) minmax(88px,.8fr);align-items:center;gap:12px;}
+#cwr-key-pools .cwr-columns {padding:8px 0;color:var(--cwr-muted);font-size:11px;border-bottom:1px solid var(--cwr-line);}
+#cwr-key-pools .cwr-data-row {padding:var(--cwr-row-space,14px) 0;border-bottom:1px solid var(--cwr-line);font-size:13px;}
+#cwr-key-pools .cwr-data-row:last-child {border:0;}
+#cwr-key-pools .cwr-identity {display:flex;align-items:center;gap:10px;min-width:0;}
+#cwr-key-pools .cwr-identity span {min-width:0;overflow-wrap:anywhere;}
+#cwr-key-pools .cwr-identity strong {font-weight:550;}
+#cwr-key-pools .cwr-sub {display:block;color:var(--cwr-muted);font-size:11px;margin-top:3px;font-weight:400;}
+#cwr-key-pools .cwr-mono {font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-numeric:tabular-nums;}
+#cwr-key-pools .cwr-action {text-align:right;}
+#cwr-key-pools .cwr-quota {font-size:12px;color:var(--cwr-muted);font-variant-numeric:tabular-nums;}
+#cwr-key-pools .cwr-track {height:5px;background:var(--cwr-raised);border-radius:4px;overflow:hidden;margin:4px 0;max-width:115px;}
+#cwr-key-pools .cwr-track span {display:block;height:100%;background:light-dark(#8b8680,#aaa196);border-radius:4px;}
+#cwr-key-pools .cwr-detail-foot {display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 18px;border-top:1px solid var(--cwr-line);flex-wrap:wrap;}
+#cwr-key-pools .cwr-detail-note {padding:11px 18px;color:var(--cwr-muted);font-size:12px;background:var(--cwr-raised);border-radius:0 0 9px 9px;}
+#cwr-key-pools .cwr-bottom {margin-top:18px;padding-top:16px;border-top:1px solid var(--cwr-line);display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;}
+#cwr-key-pools .cwr-bottom-actions {display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
+#cwr-key-pools .cwr-preview {margin-top:18px;padding:18px;background:var(--cwr-bg);border:1px solid var(--cwr-line);border-radius:9px;}
+#cwr-key-pools .cwr-preview ul {padding-left:20px;margin:12px 0;}
+#cwr-key-pools .cwr-preview li {margin:5px 0;font-size:13px;}
+#cwr-key-pools .cwr-impact-rule {padding-top:12px;border-top:1px solid var(--cwr-line);margin-top:12px;font-size:13px;}
+#cwr-key-pools .cwr-notice {font-size:12px;color:var(--cwr-green);margin-top:12px;}
+#cwr-key-pools .cwr-notice.cwr-error {color:var(--cwr-red);}
+#cwr-key-pools .cwr-empty {padding:36px 10px;text-align:center;color:var(--cwr-muted);}
+#cwr-key-pools .cwr-mobile-picker {display:none;}
+#cwr-key-pools .cwr-mobile-picker select {width:100%;padding:9px;background:var(--cwr-bg);color:var(--cwr-text);border:1px solid var(--cwr-line);border-radius:7px;}
+#cwr-key-pools .cwr-strategy {border:1px solid var(--cwr-line);background:var(--cwr-surface);border-radius:9px;padding:20px;}
+#cwr-key-pools .cwr-strategy-row {display:flex;justify-content:space-between;gap:15px;flex-wrap:wrap;padding:15px 0;border-bottom:1px solid var(--cwr-line);}
+#cwr-key-pools .cwr-strategy-row:last-child {border:0;}
+#cwr-key-pools .cwr-sr {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;}
+@media(max-width:800px) {
+  #cwr-key-pools .cwr-chrome {gap:12px;} #cwr-key-pools .cwr-example {margin-right:0;}
+  #cwr-key-pools .cwr-nav {order:3;width:100%;gap:20px;}
+  #cwr-key-pools .cwr-layout {grid-template-columns:175px minmax(0,1fr);gap:12px;}
+  #cwr-key-pools .cwr-main {padding:18px;}
+  #cwr-key-pools .cwr-columns,#cwr-key-pools .cwr-data-row {grid-template-columns:minmax(110px,1fr) minmax(80px,.7fr) minmax(74px,.65fr);gap:8px;}
+}
+@media(max-width:620px) {
+  #cwr-key-pools .cwr-chrome {padding:14px;} #cwr-key-pools .cwr-nav {display:none;}
+  #cwr-key-pools .cwr-main {padding:16px 12px;} #cwr-key-pools .cwr-heading h1 {font-size:23px;}
+  #cwr-key-pools .cwr-heading {align-items:flex-start;} #cwr-key-pools .cwr-heading .cwr-button {font-size:12px;}
+  #cwr-key-pools .cwr-layout {grid-template-columns:minmax(0,1fr);}
+  #cwr-key-pools .cwr-sidebar {display:none;} #cwr-key-pools .cwr-mobile-picker {display:block;margin-bottom:12px;}
+  #cwr-key-pools .cwr-rule {align-items:flex-start;gap:10px;padding:12px;}
+  #cwr-key-pools .cwr-rule-copy {gap:6px;} #cwr-key-pools .cwr-rule-copy>p {width:100%;}
+  #cwr-key-pools .cwr-detail-header {padding:14px 12px 0;} #cwr-key-pools .cwr-toolbar {padding:12px;}
+  #cwr-key-pools .cwr-data {padding:0 12px;} #cwr-key-pools .cwr-columns {display:none;}
+  #cwr-key-pools .cwr-data-row {grid-template-columns:minmax(0,1fr) auto;gap:8px;}
+  #cwr-key-pools .cwr-identity {grid-column:1/-1;} #cwr-key-pools .cwr-secondary {padding-left:27px;}
+  #cwr-key-pools .cwr-action {max-width:130px;} #cwr-key-pools .cwr-detail-foot,#cwr-key-pools .cwr-detail-note {padding:12px;}
+  #cwr-key-pools .cwr-bottom {align-items:flex-start;} #cwr-key-pools .cwr-bottom-actions {width:100%;justify-content:flex-end;}
+  #cwr-key-pools .cwr-name {width:175px;} #cwr-key-pools .cwr-example {font-size:11px;}
+  #cwr-key-pools .cwr-preview {padding:13px;} #cwr-key-pools .cwr-top-tabs {gap:18px;}
+}
+@media(pointer:coarse) {
+  #cwr-key-pools .cwr-button,#cwr-key-pools .cwr-link,#cwr-key-pools .cwr-subtabs button,#cwr-key-pools .cwr-top-tabs button {min-height:44px;}
+  #cwr-key-pools .cwr-search,#cwr-key-pools select,#cwr-key-pools .cwr-name {font-size:16px;min-height:44px;}
+  #cwr-key-pools .cwr-identity {min-height:44px;}
+}
+</style>
+<div id="cwr-key-pools" aria-label="API Key 账号池分流界面设计">
+  <header class="cwr-chrome">
+    <div class="cwr-brand"><span class="cwr-logo" aria-hidden="true">C</span>Codex 调度台</div>
+    <nav class="cwr-nav" aria-label="主导航示意"><span>总览</span><span>账号</span><span>自动化</span><span aria-current="page">账号调度</span><span>运行记录</span><span>设置</span></nav>
+    <span class="cwr-example">设计预览 · 示例数据</span>
+  </header>
+  <main class="cwr-main">
+    <div class="cwr-heading"><div><h1>账号调度</h1><p>按 API Key 划分账号范围，在池内保持会话连续。</p></div><button class="cwr-button cwr-primary cursor-interaction" type="button" data-action="create">＋ 新建池</button></div>
+    <div class="cwr-top-tabs" aria-label="调度设置">
+      <button type="button" class="cursor-interaction" data-page="pools" aria-pressed="true">API Key 分池</button>
+      <button type="button" class="cursor-interaction" data-page="strategy" aria-pressed="false">项目偏好与会话</button>
+    </div>
+    <section id="cwr-pool-page">
+      <div class="cwr-rule">
+        <div class="cwr-rule-copy"><label class="cwr-switch-label"><input id="cwr-enforcement" type="checkbox" checked><span>启用 API Key 账号池隔离</span></label><p class="cwr-muted">未绑定 Key 将无法使用 Codex。</p></div>
+        <span id="cwr-policy-status" class="cwr-state cwr-good">已生效</span>
+      </div>
+      <label class="cwr-mobile-picker"><span class="cwr-sr">选择账号池</span><select id="cwr-pool-select"></select></label>
+      <div class="cwr-layout">
+        <aside class="cwr-sidebar"><div class="cwr-side-head"><h3>账号池</h3><span id="cwr-pool-total" class="cwr-muted"></span></div><div id="cwr-pool-list" class="cwr-pool-list"></div></aside>
+        <section class="cwr-detail" aria-label="账号池详情">
+          <div class="cwr-detail-header">
+            <div class="cwr-detail-title"><label><span class="cwr-sr">账号池名称</span><input id="cwr-pool-name" class="cwr-name" maxlength="64" aria-label="账号池名称"></label><label class="cwr-switch-label" id="cwr-enabled-label"><input id="cwr-pool-enabled" type="checkbox"><span>池已启用</span></label></div>
+            <p id="cwr-pool-summary" class="cwr-muted"></p>
+            <div class="cwr-subtabs" aria-label="池内配置">
+              <button type="button" class="cursor-interaction" data-tab="keys" aria-pressed="true">API Keys<span class="cwr-count" id="cwr-key-count"></span></button>
+              <button type="button" class="cursor-interaction" data-tab="accounts" aria-pressed="false">账号<span class="cwr-count" id="cwr-account-count"></span></button>
+            </div>
+          </div>
+          <div class="cwr-toolbar"><label class="cwr-sr" for="cwr-search">搜索当前清单</label><input id="cwr-search" class="cwr-search" type="search" placeholder="搜索 Key 名称或打码值"></div>
+          <div id="cwr-data" class="cwr-data"></div>
+          <div class="cwr-detail-foot"><span id="cwr-list-summary" class="cwr-muted"></span><button type="button" id="cwr-delete" class="cwr-link cursor-interaction" data-action="delete">删除此池</button></div>
+          <p id="cwr-detail-note" class="cwr-detail-note"></p>
+        </section>
+      </div>
+    </section>
+    <section id="cwr-strategy-page" class="cwr-strategy" hidden>
+      <h2>池内选择策略</h2><p class="cwr-muted">API Key 决定可用范围，以下规则在该范围内生效。</p>
+      <div class="cwr-strategy-row"><span>项目首选账号</span><span>优先选择与当前池的交集</span></div>
+      <div class="cwr-strategy-row"><span>会话与子代理</span><span>沿用池内有效绑定</span></div>
+      <div class="cwr-strategy-row"><span>新会话选号</span><span>优先级 → 项目 → 额度 → 重置 → 并发</span></div>
+      <div class="cwr-strategy-row"><span>额度耗尽或认证失败</span><span>仅在同池内换号</span></div>
+      <div class="cwr-strategy-row"><span>关闭智能调度</span><span>账号池隔离继续生效</span></div>
+    </section>
+    <section id="cwr-impact" class="cwr-preview" aria-label="应用前影响预览" hidden></section>
+    <div class="cwr-bottom"><div><p id="cwr-draft-status">当前配置已生效</p><p id="cwr-unassigned-status" class="cwr-muted"></p></div><div class="cwr-bottom-actions"><button type="button" id="cwr-discard" class="cwr-button cursor-interaction" data-action="discard" disabled>放弃修改</button><button type="button" id="cwr-preview" class="cwr-button cwr-primary cursor-interaction" data-action="preview" disabled>检查并应用</button></div></div>
+    <p id="cwr-feedback" class="cwr-notice" role="status" aria-live="polite"></p>
+  </main>
+</div>
+<script>
+(() => {
+  const root = document.getElementById('cwr-key-pools');
+  const el = id => root.querySelector('#cwr-' + id);
+  const clone = x => JSON.parse(JSON.stringify(x));
+  const esc = x => String(x).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const keys = [
+    {id:'key-dev',name:'研发团队',mask:'sk-d••••••••8f2a'},
+    {id:'key-ci',name:'CI 自动化',mask:'sk-c••••••••4b7e'},
+    {id:'key-lab',name:'实验项目',mask:'sk-l••••••••1c9d'},
+    {id:'key-temp',name:'临时测试',mask:'sk-t••••••••6e3b'}
+  ];
+  const accounts = [
+    {id:'codex-01',name:'研发主账号',five:64,week:82,status:'可用'},
+    {id:'codex-02',name:'代码审查',five:28,week:74,status:'可用'},
+    {id:'codex-03',name:'生产备用',five:0,week:43,status:'五小时耗尽'},
+    {id:'codex-04',name:'实验主账号',five:91,week:68,status:'可用'},
+    {id:'codex-05',name:'实验备用',five:null,week:null,status:'额度未知'},
+    {id:'codex-06',name:'新导入账号',five:76,week:89,status:'可用'}
+  ];
+  const initial = {enabled:true,pools:[{id:'prod',name:'生产池',enabled:true},{id:'lab',name:'实验池',enabled:true}],members:{'codex-01':'prod','codex-02':'prod','codex-03':'prod','codex-04':'lab','codex-05':'lab','codex-06':''},bindings:{'key-dev':'prod','key-ci':'prod','key-lab':'lab','key-temp':''}};
+  let saved = clone(initial), draft = clone(initial), selected = 'prod', tab = 'keys', page = 'pools', search = '', preview = false, message = '', messageError = false, lastSnapshot = '';
+  const design = {compact:false};
+  const pool = id => draft.pools.find(p => p.id === id);
+  const poolName = id => pool(id)?.name || '未分配';
+  const count = (map,id) => Object.values(map).filter(v => v === id).length;
+  function changes() {
+    const list = [];
+    if(draft.enabled !== saved.enabled) list.push(draft.enabled ? '开启 API Key 账号池隔离' : '关闭隔离，恢复 CPA 原有候选范围');
+    draft.pools.forEach(p => {
+      const old = saved.pools.find(x => x.id === p.id);
+      if(!old) list.push('创建账号池「' + p.name + '」');
+      else { if(p.name !== old.name) list.push('「' + old.name + '」重命名为「' + p.name + '」'); if(p.enabled !== old.enabled) list.push((p.enabled ? '启用' : '暂停') + '「' + p.name + '」'); }
+    });
+    saved.pools.filter(p => !pool(p.id)).forEach(p => list.push('删除账号池「' + p.name + '」'));
+    keys.forEach(k => {if(draft.bindings[k.id] !== saved.bindings[k.id]) list.push(k.name + '：' + (saved.pools.find(p => p.id === saved.bindings[k.id])?.name || '未绑定') + ' → ' + (draft.bindings[k.id] ? poolName(draft.bindings[k.id]) : '未绑定'));});
+    accounts.forEach(a => {if(draft.members[a.id] !== saved.members[a.id]) list.push(a.name + '：' + (saved.pools.find(p => p.id === saved.members[a.id])?.name || '未分配') + ' → ' + poolName(draft.members[a.id]));});
+    return list;
+  }
+  function validConfig(v) {
+    if(!v || typeof v.enabled !== 'boolean' || !Array.isArray(v.pools) || v.pools.length > 20 || !v.bindings || !v.members) return false;
+    const ids = new Set();
+    for(const p of v.pools) {if(!p || typeof p.id !== 'string' || !/^[a-z0-9-]{1,40}$/.test(p.id) || ids.has(p.id) || typeof p.name !== 'string' || !p.name.trim() || p.name.length > 64 || typeof p.enabled !== 'boolean') return false; ids.add(p.id);}
+    return keys.every(k => v.bindings[k.id] === '' || ids.has(v.bindings[k.id])) && accounts.every(a => v.members[a.id] === '' || ids.has(v.members[a.id]));
+  }
+  function restore(state) {
+    const p = state?.privateContent;
+    if(!p || p.version !== 1 || !validConfig(p.saved) || !validConfig(p.draft)) return;
+    saved = clone(p.saved); draft = clone(p.draft); selected = p.selected === 'unassigned' || pool(p.selected) ? p.selected : draft.pools[0]?.id || 'unassigned';
+    tab = p.tab === 'accounts' ? 'accounts' : 'keys'; page = p.page === 'strategy' ? 'strategy' : 'pools'; design.compact = !!p.compact; preview = false; search = ''; message = ''; messageError = false; lastSnapshot = JSON.stringify(p);
+  }
+  function remember() {
+    if(!window.openai?.setWidgetState) return;
+    const privateContent = {version:1,saved,draft,selected,tab,page,compact:design.compact};
+    lastSnapshot = JSON.stringify(privateContent);
+    window.openai.setWidgetState({modelContent:{design:'API Key 账号池分流',selectedPool:poolName(selected),view:tab,draftPools:draft.pools.map(p => ({name:p.name,enabled:p.enabled,keys:keys.filter(k => draft.bindings[k.id] === p.id).map(k => k.name),accounts:accounts.filter(a => draft.members[a.id] === p.id).map(a => a.name)})),unsavedChanges:changes()},privateContent}).catch(() => {});
+  }
+  function renderRows() {
+    const isKeys = tab === 'keys', source = isKeys ? keys : accounts, map = isKeys ? draft.bindings : draft.members;
+    const shown = source.filter(x => (selected !== 'unassigned' || !map[x.id]) && (x.name + ' ' + (x.mask || x.id)).toLowerCase().includes(search.toLowerCase()));
+    el('search').placeholder = isKeys ? '搜索 Key 名称或打码值' : '搜索账号名称或 ID';
+    const rows = shown.map(x => {
+      const assigned = map[x.id] || '', checked = selected !== 'unassigned' && assigned === selected;
+      const locked = !isKeys && !!assigned && assigned !== selected;
+      const checkbox = selected === 'unassigned' ? '' : '<input type="checkbox" data-item="' + x.id + '" aria-label="' + esc((isKeys ? '绑定 Key ' : '选择账号 ') + x.name) + '" ' + (checked ? 'checked ' : '') + (locked ? 'disabled ' : '') + '>';
+      const identity = '<label class="cwr-identity">' + checkbox + '<span><strong>' + esc(x.name) + '</strong><span class="cwr-sub cwr-mono">' + esc(x.mask || x.id) + '</span></span></label>';
+      let middle, action;
+      if(isKeys) {
+        middle = '<div class="cwr-secondary"><span class="' + (!assigned ? 'cwr-warning' : '') + '">' + esc(assigned ? poolName(assigned) : '未绑定') + '</span>' + (assigned && !pool(assigned).enabled ? '<span class="cwr-sub">池已暂停</span>' : '') + '</div>';
+        if(selected === 'unassigned') action = '<select data-assign="' + x.id + '" aria-label="为 ' + esc(x.name) + ' 选择账号池" class="cwr-search"><option value="">选择池</option>' + draft.pools.map(p => '<option value="' + p.id + '">' + esc(p.name) + '</option>').join('') + '</select>';
+        else if(checked) action = '<span class="cwr-state ' + (pool(selected).enabled ? 'cwr-good' : 'cwr-warning') + '">' + (pool(selected).enabled ? '已绑定' : '请求将拒绝') + '</span>';
+        else action = '<button type="button" class="cwr-button cwr-small cursor-interaction" data-bind="' + x.id + '">' + (assigned ? '改绑到此池' : '绑定到此池') + '</button>';
+      } else {
+        middle = '<div class="cwr-quota cwr-secondary">' + (x.five === null ? '五小时 / 周：未知' : '五小时 ' + x.five + '% · 周 ' + x.week + '%<div class="cwr-track"><span style="width:' + x.five + '%"></span></div>') + '</div>';
+        if(selected === 'unassigned') action = '<select data-assign="' + x.id + '" aria-label="为 ' + esc(x.name) + ' 选择账号池" class="cwr-search"><option value="">选择池</option>' + draft.pools.map(p => '<option value="' + p.id + '">' + esc(p.name) + '</option>').join('') + '</select>';
+        else action = '<span class="' + (x.status === '可用' ? 'cwr-good' : 'cwr-warning') + '">' + esc(x.status) + '</span><span class="cwr-sub">' + esc(assigned ? (checked ? '属于本池' : '属于' + poolName(assigned)) : '未分配') + '</span>';
+      }
+      return '<div class="cwr-data-row">' + identity + middle + '<div class="cwr-action">' + action + '</div></div>';
+    }).join('');
+    el('data').innerHTML = '<div class="cwr-columns"><span>' + (isKeys ? 'API Key' : 'Codex 账号') + '</span><span>' + (isKeys ? '当前账号池' : '剩余额度') + '</span><span class="cwr-action">' + (isKeys ? '绑定' : '状态 / 归属') + '</span></div>' + (rows || '<p class="cwr-empty">' + (search ? '没有匹配结果' : '全部已分配') + '</p>');
+    el('list-summary').textContent = '显示 ' + shown.length + ' 个' + (isKeys ? ' Key' : '账号') + (isKeys ? ' · 仅展示打码值' : ' · 额度为示例观测');
+  }
+  function renderPreview() {
+    el('impact').hidden = !preview;
+    if(!preview) return;
+    const denied = keys.filter(k => !draft.bindings[k.id] || !pool(draft.bindings[k.id])?.enabled || !count(draft.members,draft.bindings[k.id]));
+    const changedKeys = keys.filter(k => saved.bindings[k.id] !== draft.bindings[k.id]);
+    el('impact').innerHTML = '<h2>应用前影响预览</h2><ul>' + changes().map(c => '<li>' + esc(c) + '</li>').join('') + '</ul><div class="cwr-impact-rule">' + (draft.enabled ? '<p class="' + (denied.length ? 'cwr-warning' : 'cwr-good') + '">' + (denied.length ? '以下 Key 将无法发起新执行：' + denied.map(k => esc(k.name)).join('、') + '。' : '所有 Key 均已绑定到启用且有账号的池。') + '</p><p class="cwr-muted">池内无可用账号时返回错误，不借用其他池的账号。</p>' : '<p class="cwr-warning">关闭后，各 Key 恢复 CPA 原有候选范围，账号池隔离不再生效。</p>') + (changedKeys.length ? '<p class="cwr-muted">改绑 Key 的旧会话绑定将重新核验，下次请求可能需要新建会话。</p>' : '') + '<p class="cwr-muted">已发送请求继续完成。这里只演示配置流程。</p></div><div class="cwr-bottom"><span class="cwr-muted">模拟检查通过</span><div class="cwr-bottom-actions"><button type="button" class="cwr-button cursor-interaction" data-action="back">返回编辑</button><button type="button" class="cwr-button cwr-primary cursor-interaction" data-action="apply">应用变更</button></div></div>';
+  }
+  function render() {
+    if(selected !== 'unassigned' && !pool(selected)) selected = draft.pools[0]?.id || 'unassigned';
+    root.style.setProperty('--cwr-row-space', design.compact ? '9px' : '14px');
+    const p = pool(selected), edits = changes(), n = edits.length;
+    root.querySelectorAll('[data-page]').forEach(b => b.setAttribute('aria-pressed',String(b.dataset.page === page)));
+    el('pool-page').hidden = page !== 'pools'; el('strategy-page').hidden = page !== 'strategy';
+    root.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-pressed',String(b.dataset.tab === tab)));
+    el('enforcement').checked = draft.enabled;
+    el('policy-status').textContent = n ? '有未应用修改' : saved.enabled ? '已生效' : '隔离未开启';
+    el('policy-status').className = 'cwr-state ' + (n ? 'cwr-warning' : saved.enabled ? 'cwr-good' : 'cwr-muted');
+    el('pool-total').textContent = draft.pools.length + ' 个';
+    el('pool-list').innerHTML = draft.pools.map(x => '<button type="button" class="cwr-pool cursor-interaction" data-pool="' + x.id + '" aria-pressed="' + (selected === x.id) + '"><span class="cwr-pool-name">' + esc(x.name) + (!x.enabled ? '<span class="cwr-pill">暂停</span>' : '') + '</span><p>' + count(draft.members,x.id) + ' 个账号 · ' + count(draft.bindings,x.id) + ' 个 Key</p></button>').join('') + '<button type="button" class="cwr-pool cwr-unassigned cursor-interaction" data-pool="unassigned" aria-pressed="' + (selected === 'unassigned') + '"><span class="cwr-pool-name">未分配<span class="cwr-pill">' + (count(draft.members,'') + count(draft.bindings,'')) + '</span></span><p>' + count(draft.members,'') + ' 个账号 · ' + count(draft.bindings,'') + ' 个 Key</p></button>';
+    el('pool-select').innerHTML = draft.pools.map(x => '<option value="' + x.id + '">' + esc(x.name) + '</option>').join('') + '<option value="unassigned">未分配</option>'; el('pool-select').value = selected;
+    el('pool-name').value = p?.name || '未分配'; el('pool-name').disabled = !p;
+    el('enabled-label').hidden = !p; el('pool-enabled').checked = p?.enabled || false;
+    el('enabled-label').querySelector('span').textContent = p?.enabled ? '池已启用' : '池已暂停';
+    el('pool-summary').textContent = !p ? '分配后才可参与按 Key 分流，不作为默认池。' : p.enabled ? count(draft.members,selected) + ' 个账号由本池 Key 共用，池间不借号。' : '暂停后拒绝本池的新执行，已有执行继续完成。';
+    el('key-count').textContent = count(draft.bindings,p ? selected : ''); el('account-count').textContent = count(draft.members,p ? selected : '');
+    el('delete').hidden = !p; el('delete').disabled = !!p && count(draft.bindings,selected) > 0;
+    el('delete').textContent = !!p && count(draft.bindings,selected) > 0 ? '解绑所有 Key 后可删除池' : '删除此池';
+    el('detail-note').textContent = tab === 'keys' ? '同池 Key 共用这些账号。改绑仅进入草稿，检查并应用后生效。' : '勾选池内账号；已属于其他池的账号需先排空，再单独迁移。';
+    el('draft-status').textContent = n ? n + ' 项修改尚未应用' : '当前示例配置已应用';
+    const unbound = count(draft.bindings,'');
+    el('unassigned-status').textContent = unbound + ' 个 Key 未绑定' + (draft.enabled ? '，应用隔离后将被拒绝。' : '；隔离未开启时沿用 CPA 原有路由。');
+    el('discard').disabled = !n; el('preview').disabled = !n; el('preview').hidden = preview;
+    el('search').value = search; el('feedback').textContent = message;
+    el('feedback').className = 'cwr-notice' + (messageError ? ' cwr-error' : ''); el('feedback').setAttribute('role',messageError ? 'alert' : 'status');
+    renderRows(); renderPreview();
+  }
+  function edit() {preview = false;message = '';messageError = false;render();remember();}
+  root.addEventListener('click', event => {
+    const button = event.target.closest('button'); if(!button || !root.contains(button) || button.disabled) return;
+    if(button.dataset.pool) {selected = button.dataset.pool;search = '';render();remember();return;}
+    if(button.dataset.tab) {tab = button.dataset.tab;search = '';render();remember();return;}
+    if(button.dataset.page) {page = button.dataset.page;render();remember();return;}
+    if(button.dataset.bind && pool(selected)) {draft.bindings[button.dataset.bind] = selected;edit();return;}
+    switch(button.dataset.action) {
+      case 'create': {
+        if(draft.pools.length >= 20) {message = '设计预览最多创建 20 个池。';messageError = true;render();break;}
+        const id = 'pool-' + Date.now().toString(36); let i = 1; while(draft.pools.some(p => p.name === '新账号池 ' + i)) i++;
+        draft.pools.push({id,name:'新账号池 ' + i,enabled:true}); selected = id;page = 'pools';tab = 'accounts';search = '';edit();el('pool-name').focus();el('pool-name').select();break;
+      }
+      case 'delete': {
+        if(!pool(selected) || count(draft.bindings,selected)) break;
+        const name = poolName(selected); accounts.forEach(a => {if(draft.members[a.id] === selected) draft.members[a.id] = '';}); draft.pools = draft.pools.filter(p => p.id !== selected); selected = draft.pools[0]?.id || 'unassigned';edit();message = '「' + name + '」已从草稿移除，账号回到未分配。';render();break;
+      }
+      case 'discard': draft = clone(saved);preview = false;messageError = false;message = '已恢复上次应用的示例配置。';render();remember();break;
+      case 'preview': preview = true;message = '';messageError = false;render();remember();break;
+      case 'back': preview = false;render();remember();break;
+      case 'apply': saved = clone(draft);preview = false;messageError = false;message = '示例变更已应用；真实 CPA 配置未修改。';render();remember();break;
+    }
+  });
+  root.addEventListener('change', event => {
+    const target = event.target;
+    if(target.id === 'cwr-enforcement') {draft.enabled = target.checked;edit();}
+    else if(target.id === 'cwr-pool-enabled' && pool(selected)) {pool(selected).enabled = target.checked;edit();}
+    else if(target.id === 'cwr-pool-name' && pool(selected)) {
+      const value = target.value.trim();
+      if(!value || draft.pools.some(p => p.id !== selected && p.name === value)) {message = '请输入不重复的账号池名称。';messageError = true;render();return;}
+      pool(selected).name = value;edit();
+    } else if(target.id === 'cwr-pool-select') {selected = target.value;search = '';render();remember();}
+    else if(target.dataset.item && pool(selected)) {const map = tab === 'keys' ? draft.bindings : draft.members;map[target.dataset.item] = target.checked ? selected : '';edit();}
+    else if(target.dataset.assign && pool(target.value)) {(tab === 'keys' ? draft.bindings : draft.members)[target.dataset.assign] = target.value;edit();}
+  });
+  el('search').addEventListener('input', event => {search = event.target.value;renderRows();});
+  restore(window.openai?.widgetState);render();
+  window.addEventListener('openai:set_globals', event => {const state = event.detail?.globals?.widgetState;if(state && JSON.stringify(state.privateContent) !== lastSnapshot) {restore(state);render();}});
+  if(globalThis.Tweak) {const tweak = new Tweak({container:root,onChange:() => {render();remember();}});tweak.addToggle(design,'compact',{label:'紧凑列表'});}
+})();
+</script>

@@ -1,8 +1,8 @@
 (function (context) {
   'use strict';
 
-  const reasonNames = {session_affinity: '沿用会话', parent_affinity: '继承父会话', project_preference: '项目首选', quota_load: '额度与负载择优', failover: '故障重选', pinned: '指定账号', host_selected: '宿主选号', scheduler_busy: '绑定账号繁忙', account_unavailable: '账号不可用', available_pool: '可用候选分配', selection_reuse: '复用选号结果', unknown: '原因未提供'};
-  const triggerNames = {manual: '手动唤醒', manual_single: '手动单账号', manual_batch: '手动批量', periodic: '定期查询', five_hour_expiry: '五小时到期', weekly_expiry: '周额度到期', initial_sync: '初始核实', wake_preflight: '唤醒前核实', wake_verification: '发送后核实', five_hour_reset: '五小时重置', weekly_reset: '周额度重置', daily: '每日容量准备', prompt_generation: '手动生成', reset_expiry: '临近到期', expiry_reset: '临近到期', manual_generation: '手动生成', shared_query: '合并查询需求'};
+  const reasonNames = {early_switch: '五小时余额提前换号', session_affinity: '沿用会话', parent_affinity: '继承父会话', project_preference: '项目首选', quota_load: '额度与负载择优', failover: '故障重选', pinned: '指定账号', host_selected: '宿主选号', scheduler_busy: '绑定账号繁忙', account_unavailable: '账号不可用', available_pool: '可用候选分配', selection_reuse: '复用选号结果', unknown: '原因未提供'};
+  const triggerNames = {standby_query: '备用账号额度查询', manual: '手动唤醒', manual_single: '手动单账号', manual_batch: '手动批量', periodic: '定期查询', five_hour_expiry: '五小时到期', weekly_expiry: '周额度到期', initial_sync: '初始核实', wake_preflight: '唤醒前核实', wake_verification: '发送后核实', five_hour_reset: '五小时重置', weekly_reset: '周额度重置', daily: '每日容量准备', prompt_generation: '手动生成', reset_expiry: '临近到期', expiry_reset: '临近到期', manual_generation: '手动生成', shared_query: '合并查询需求'};
   const kindNames = {query: '额度查询', quota_query: '额度查询', wake: '窗口唤醒', generation: '候选生成', prompt_generation: '候选生成', reset: '重置卡使用', reset_card: '重置卡使用', reset_query: '重置卡详情', reset_consume: '重置卡使用'};
   const own = (value, key) => value != null && Object.hasOwn(value, key);
   const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -64,7 +64,7 @@
       const range = localRange(filters.range || 'today', now);
       for (const key of ['from', 'to']) if (range[key]) query.set(key, range[key]);
       query.set('page', String(Math.max(1, count(filters.page) || 1)));
-      query.set('limit', String(Math.min(100, Math.max(1, count(filters.limit) || 7))));
+      query.set('limit', String(Math.min(100, Math.max(1, count(filters.limit) || 20))));
     }
     return '/traffic?' + query.toString();
   }
@@ -110,6 +110,7 @@
       case 'project_preference': return '这是该项目设置的首选账号。';
       case 'available_pool': return '从当时可用的账号中选中了这个账号。';
       case 'selection_reuse': return '继续使用此前选中的账号。';
+      case 'early_switch': return '原账号五小时余额已到换号阈值，选用了已确认额度充足的备用账号。';
       case 'quota_load': return '按当时的额度和繁忙程度，选中了这个账号。';
       case 'failover': return '原账号出现故障，改用这个账号。';
       case 'pinned': return '请求或任务指定了这个账号。';
@@ -156,7 +157,12 @@
     let callerOpen = false, callerQuery = '', callerActive = -1, callerChoices = [];
     let accountDisplay = options.displayAccount || (value => value || '—'), analysisMetric = 'attempts', matrixGroup = 'project';
     let knownFacets = {projects: new Map(), callers: new Map(), accounts: new Map(), models: new Map()};
-    const filtersByPage = Object.fromEntries(['users', 'plugin', 'analysis'].map(key => [key, {search: '', project: '', caller: '', account: '', model: '', status: '', session: '', range: 'today', page: 1, limit: key==='plugin'?6:7}]));
+    const filtersByPage = Object.fromEntries(['users', 'plugin', 'analysis'].map(key => [key, {search: '', project: '', caller: '', account: '', model: '', status: '', session: '', range: 'today', page: 1, limit: 20}]));
+    const columnsByPage = {
+      users: [['time','时间'],['caller','API Key'],['model','模型'],['account','执行账号'],['result','结果'],['latency','耗时 / 首字'],['input','输入'],['cached','缓存读取'],['output','输出'],['project','项目 / 会话'],['reason','分流原因'],['request','请求 ID']],
+      plugin: [['time','时间'],['kind','调用'],['model','模型'],['account','执行账号'],['result','结果'],['latency','耗时 / 首字'],['input','输入'],['cached','缓存读取'],['output','输出'],['trigger','触发原因'],['request','请求 ID']]
+    };
+    const hiddenColumns = {users: new Set(['request']), plugin: new Set(['request'])};
     const gate = new VersionGate(options.instanceId || '');
     const listeners = [];
     function el(tag, className = '', text = '') { const node = document.createElement(tag); if (className) node.className = className; if (text !== '') node.textContent = String(text); return node; }
@@ -221,10 +227,22 @@
     const more = el('details', 'rr-more'); more.append(el('summary', '', '更多筛选')); const moreBody = el('div', 'rr-more-body'); const model = el('input'); model.placeholder = '全部模型'; model.className='rr-model-filter'; model.setAttribute('aria-label', '模型筛选'); const status = el('select'); status.setAttribute('aria-label', '结果筛选'); for (const [value,label] of [['','全部结果'],['completed','成功'],['failed','失败'],['unknown','结果未知'],['running','执行中'],['not_sent','未发起']]) { const option = el('option','',label); option.value=value; status.append(option); } const clear = button('清除筛选', () => resetFilters()); moreBody.append(model, status, clear); more.append(moreBody); filters.append(more);
     const refreshButton = button('刷新记录', () => refresh(true), 'rr-button rr-refresh'); refreshButton.prepend(icon('refresh')); if (!options.hideRefresh) filters.append(refreshButton);
     const summary = el('div', 'rr-summary'), feedback = el('div', 'rr-feedback'); feedback.setAttribute('role', 'status'); feedback.hidden = true;
-    const workspace = el('div', 'rr-workspace'), listPanel = el('section', 'rr-list-panel'), detailPanel = el('aside', 'rr-detail'); detailPanel.setAttribute('aria-label', '请求详情');
-    const tableScroll = el('div', 'rr-table-scroll'), table = el('table', 'rr-table'), head = el('thead'), body = el('tbody'); table.append(head, body); tableScroll.append(table); const pagination = el('footer', 'rr-pagination'); const listHelp = el('p', 'rr-list-help'); listPanel.append(tableScroll, pagination, listHelp); workspace.append(listPanel, detailPanel);
+    const workspace = el('div', 'rr-workspace'), listPanel = el('section', 'rr-list-panel'), detailPanel = el('dialog', 'rr-detail'); detailPanel.setAttribute('aria-labelledby', 'rr-detail-title');
+    const listToolbar = el('div', 'rr-list-toolbar'), listHeading = el('div', 'rr-list-heading'), listTitle = el('h2'), listCount = el('span', 'rr-list-count'); listHeading.append(listTitle, listCount);
+    const columnsMenu = el('details', 'rr-columns'), columnsSummary = el('summary', 'rr-button', '显示列'), columnsBody = el('div', 'rr-columns-body'); columnsMenu.append(columnsSummary, columnsBody); listToolbar.append(listHeading, columnsMenu);
+    const tableScroll = el('div', 'rr-table-scroll'); tableScroll.tabIndex = 0; tableScroll.setAttribute('role', 'region'); tableScroll.setAttribute('aria-label', '运行记录表格，可横向滚动');
+    const table = el('table', 'rr-table'), head = el('thead'), body = el('tbody'); table.append(head, body); tableScroll.append(table);
+    const pagination = el('footer', 'rr-pagination'), pageInfo = el('span'), pageControls = el('div', 'rr-page-controls'), pageSize = el('select'); pageSize.setAttribute('aria-label', '每页记录数');
+    for (const size of [20, 50, 100]) { const option = el('option', '', size + ' 条 / 页'); option.value = String(size); pageSize.append(option); }
+    const pages = el('div', 'rr-pages'); pageControls.append(pageSize, pages); pagination.append(pageInfo, pageControls);
+    const listHelp = el('p', 'rr-list-help'); listPanel.append(listToolbar, tableScroll, pagination, listHelp); workspace.append(listPanel);
     const analysis = el('div', 'rr-analysis'); analysis.hidden = true;
-    root.append(filters, summary, feedback, workspace, analysis);
+    root.append(filters, summary, feedback, workspace, analysis, detailPanel);
+    listen(pageSize, 'change', () => { changeFilter('limit', Number(pageSize.value)); tableScroll.scrollTop = 0; });
+    listen(detailPanel, 'cancel', event => { event.preventDefault(); closeDetail(); });
+    listen(detailPanel, 'click', event => { if (event.target === detailPanel) { const box = detailPanel.getBoundingClientRect(); if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) closeDetail(); } });
+    listen(columnsMenu, 'keydown', event => { if (event.key === 'Escape') { columnsMenu.open = false; columnsSummary.focus(); } });
+    listen(document, 'click', event => { if (!columnsMenu.contains(event.target)) columnsMenu.open = false; });
     listen(search, 'input', () => changeFilter('search', search.value, true));
     for (const [name, field] of Object.entries(fields)) listen(field.input, 'input', () => {
       if (name === 'caller') {
@@ -280,8 +298,8 @@
       if (callerActive >= 0) field.input.setAttribute('aria-activedescendant', nodes[callerActive].id); else field.input.removeAttribute('aria-activedescendant');
     }
     function updateFilterControls() { const value = readFilters(); search.value = value.search; for (const [name,field] of Object.entries(fields)) field.input.value = name==='caller'&&value[name]?displayCaller(value[name]):value[name]; model.value=value.model; status.value=value.status; range.value=value.range; search.placeholder = page === 'plugin' ? '搜索账号、模型或请求 ID' : '搜索请求或会话'; fields.caller.input.parentNode.hidden = page === 'plugin'; fields.project.input.parentNode.hidden = page === 'plugin'; fields.account.input.parentNode.hidden=page==='analysis'; searchBox.hidden=page==='analysis'; more.hidden=page==='analysis'; if(page==='analysis')filters.insertBefore(model,range);else moreBody.insertBefore(model,status); }
-    function changeFilter(name, value, delayed = false) { if (!filtersByPage[page]) return; clearTimeout(timer); listController?.abort(); detailController?.abort(); gate.begin('detail'); detailPending=null; Object.assign(readFilters(), {[name]:value, ...name==='search'?{session:''}:{}, page:1}); gate.begin('list'); listPending = null; selected=null; detail=null; detailError=''; if (delayed) timer=setTimeout(() => refresh(true),250); else void refresh(true); }
-    function resetFilters() { Object.assign(readFilters(), {search:'',project:'',caller:'',account:'',model:'',status:'',session:'',range:'today',page:1}); updateFilterControls(); selected=null; detail=null; void refresh(true); }
+    function changeFilter(name, value, delayed = false) { if (!filtersByPage[page]) return; clearTimeout(timer); listController?.abort(); closeDetail(false); Object.assign(readFilters(), {[name]:value, ...name==='search'?{session:''}:{}, page:1}); gate.begin('list'); listPending = null; if (delayed) timer=setTimeout(() => refresh(true),250); else void refresh(true); }
+    function resetFilters() { Object.assign(readFilters(), {search:'',project:'',caller:'',account:'',model:'',status:'',session:'',range:'today',page:1}); updateFilterControls(); closeDetail(false); void refresh(true); }
     function rememberFacets(payload) {
       for (const value of knownFacets.callers.keys()) knownFacets.callers.set(value, displayCaller(value));
       for (const item of payload.facets?.projects || []) if (item?.id) knownFacets.projects.set(item.id, item.name || item.id);
@@ -309,30 +327,70 @@
       feedback.hidden=!text; feedback.className='rr-feedback'+(tone?' rr-'+tone:''); feedback.textContent=text;
       refreshButton.disabled=!connected; refreshButton.setAttribute('aria-busy',String(loading));
     }
+    function setText(node, value) { if (node.textContent !== value) node.textContent = value; }
     function textCell(primary, secondary='', className='') { const cell=el('td',className);cell.append(el('strong','rr-primary',primary));if(secondary)cell.append(el('small','rr-secondary',secondary));return cell; }
+    function visibleColumns() { return columnsByPage[page].filter(([id]) => !hiddenColumns[page].has(id)); }
+    function numericColumn(id) { return ['latency', 'input', 'cached', 'output'].includes(id); }
+    function renderColumns() {
+      const items = columnsByPage[page].map(([id, title]) => {
+        const label = key(el('label', 'rr-column-option'), id), input = el('input'); input.type = 'checkbox'; input.checked = !hiddenColumns[page].has(id); input.disabled = id === 'time'; input.dataset.column = id;
+        input.onchange = () => { if (input.checked) hiddenColumns[page].delete(id); else hiddenColumns[page].add(id); renderList(); };
+        label.append(input, el('span', '', title + (id === 'time' ? '（固定）' : ''))); return label;
+      });
+      items.push(button('恢复默认列', () => { hiddenColumns[page] = new Set(['request']); renderColumns(); renderList(); }, 'rr-button rr-reset-columns'));
+      // Rebuilt only when switching views or resetting, so polling preserves checkbox focus.
+      columnsBody.replaceChildren(...items);
+    }
     function rowFor(record) {
-      const row=key(el('tr',selected?.id===record.id?'rr-selected':''),record.id); row.tabIndex=0; row.setAttribute('aria-selected',String(selected?.id===record.id));row.setAttribute('aria-label',(page==='plugin'?kindName(record.kind):projectLabel(record))+'，'+recordStatus(record).label+'，查看详情');
-      row.onclick=()=>select(record,row);row.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();select(record,row)}};
-      row.append(textCell(date(record.created_at)));
-      if(page==='plugin') {
-        row.append(textCell(kindName(record.kind), ['query','quota_query','reset_query'].includes(record.kind)?'不调用模型': ['wake','generation','prompt_generation'].includes(record.kind)?'模型调用':'卡片操作'));
-        row.append(textCell(account(record.account_id),record.model||'')); row.append(textCell(triggerName(record.trigger)));
-      } else {
-        row.append(textCell(projectLabel(record),record.session?(record.parent_session?'子会话 ':'会话 ')+clippedID(record.session):'会话未知'));
-        const label = displayCaller(record.caller), masked = maskedCallerKey(record.caller);
-        const user = textCell(label, masked !== label ? masked : '');
-        user.append(el('small', 'rr-secondary', record.model || '模型未记录')); row.append(user);
-        row.append(textCell(record.status==='running'&&!record.account_id?'等待分配':account(record.account_id)));
-        row.append(textCell(reasonName(record.reason),record.reason==='host_selected'?'原因未提供':'',record.reason==='failover'?'rr-warning':''));
+      const row = key(el('tr', selected?.id === record.id ? 'rr-selected' : ''), record.id); row.tabIndex = 0;
+      row.setAttribute('aria-haspopup', 'dialog'); row.setAttribute('aria-label', (page === 'plugin' ? kindName(record.kind) : projectLabel(record)) + '，' + recordStatus(record).label + '，查看详情');
+      row.onclick = function () { select(record, this); };
+      row.onkeydown = function (event) { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(record, this); } };
+      for (const [id] of visibleColumns()) {
+        let cell;
+        if (id === 'time') {
+          const at = Date.parse(record.created_at);
+          cell = textCell(Number.isFinite(at) ? new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'2-digit', day:'2-digit'}).format(at) : '—', date(record.created_at), 'rr-time-cell');
+        } else if (id === 'caller') {
+          const label = displayCaller(record.caller), masked = maskedCallerKey(record.caller); cell = textCell(label, masked !== label ? masked : '');
+        } else if (id === 'model') cell = textCell(record.model || '—', '', 'rr-mono');
+        else if (id === 'account') cell = textCell(record.status === 'running' && !record.account_id ? '等待分配' : account(record.account_id));
+        else if (id === 'project') cell = textCell(projectLabel(record), record.session ? (record.parent_session ? '子会话 ' : '会话 ') + clippedID(record.session) : '会话未知');
+        else if (id === 'kind') cell = textCell(kindName(record.kind), ['query','quota_query','reset_query'].includes(record.kind) ? '不调用模型' : ['wake','generation','prompt_generation'].includes(record.kind) ? '模型调用' : '卡片操作');
+        else if (id === 'trigger') cell = textCell(triggerName(record.trigger));
+        else if (id === 'reason') cell = textCell(reasonName(record.reason), '', record.reason === 'failover' ? 'rr-warning' : '');
+        else if (id === 'latency') cell = textCell(duration(record.latency_ms), '首字 ' + duration(record.ttft_ms), 'rr-num');
+        else if (['input','cached','output'].includes(id)) cell = textCell(formatNumber(record[id + '_tokens']), '', 'rr-num');
+        else if (id === 'request') cell = textCell(clippedID(record.request_id || record.id), '', 'rr-mono');
+        else if (id === 'result') {
+          cell = el('td'); cell.append(badge(record));
+          const extra = page === 'plugin' ? (record.http_status ? 'HTTP ' + record.http_status : record.attempted === false ? '未确认进入上游调用' : '') : record.status === 'running' && record.attempt_count === 0 ? (record.account_id ? '等待执行结果' : '等待分配账号') : count(record.attempt_count) !== null ? record.attempt_count + ' 次尝试' : '';
+          if (extra) cell.append(el('small', 'rr-secondary', extra));
+        }
+        cell.dataset.column = id;
+        cell.title = id === 'request' ? record.request_id || record.id : id === 'project' ? [projectLabel(record), record.session].filter(Boolean).join('\n') : cell.textContent;
+        row.append(key(cell, id));
       }
-      const result=el('td');result.append(badge(record));const extra=page==='plugin'?(record.http_status?'HTTP '+record.http_status:record.attempted===false?'未确认进入上游调用':''):record.status==='running'&&record.attempt_count===0?(record.account_id?'等待执行结果':'等待分配账号'):count(record.attempt_count)!==null?record.attempt_count+' 次尝试':'';if(extra)result.append(el('small','rr-secondary',extra));row.append(result);return row;
+      return row;
     }
     function renderList() {
-      const plugin=page==='plugin', titles=plugin?['时间','调用','账号 / 模型','触发原因','结果']:['时间','项目 / 会话','API Key / 模型','执行账号','分流原因','结果']; const header=el('tr');for(const title of titles)header.append(el('th','',title)); replace(head,[header]);
-      const records=data?.records||[]; if(records.length)replace(body,records.map(rowFor));else {const row=el('tr'),cell=el('td');cell.colSpan=titles.length;cell.append(empty(!connected?'等待连接 CPA':loading?'正在读取记录':'暂无运行记录',!connected?'连接后显示后台已采集的真实请求。':error?'读取恢复后可再次查看。':'当前筛选范围内没有已保留的记录。'));row.append(cell);replace(body,[row]);}
-      const total=count(data?.total),current=count(data?.page)||readFilters().page,limit=count(data?.limit)||7,totalPages=total===null?1:Math.max(1,Math.ceil(total/limit)); const caption=el('span','',total===null?'尚未读取记录':total?'显示 '+((current-1)*limit+1)+'–'+Math.min(current*limit,total)+'，共 '+total+(plugin?' 次调用':' 个用户请求'):'共 0 条记录');
-      const pages=el('div','rr-pages');for(const [label,target] of [['‹',current-1],...([...new Set([1,current-1,current,current+1,totalPages])].filter(n=>n>0&&n<=totalPages).sort((a,b)=>a-b).map(n=>[String(n),n])),['›',current+1]]) {const b=button(label,()=>{readFilters().page=target;selected=null;detail=null;void refresh(true)},'rr-page');b.disabled=!connected||target<1||target>totalPages;b.setAttribute('aria-label',label==='‹'?'上一页':label==='›'?'下一页':'第 '+label+' 页');if(target===current&&/^\d/.test(label))b.setAttribute('aria-current','page');pages.append(key(b,label+':'+target));} replace(pagination,[caption,pages]);
-      listHelp.textContent=plugin?'展示已保留的插件操作汇总；同一操作可能包含多次调用，不代表完整网络日志。':'按请求分组，展开详情查看每次上游尝试；缺失原因不作推测。';
+      const plugin = page === 'plugin', columns = visibleColumns(), header = el('tr');
+      setText(listTitle, plugin ? '插件调用' : '用户请求'); setText(listCount, data ? formatNumber(data.total) + ' 条' : '—'); table.setAttribute('aria-label', listTitle.textContent);
+      for (const [id, title] of columns) { const cell = el('th', numericColumn(id) ? 'rr-num' : '', title); cell.scope = 'col'; cell.dataset.column = id; header.append(key(cell, id)); } replace(head, [header]);
+      const records = data?.records || [];
+      if (records.length) replace(body, records.map(rowFor));
+      else { const row = el('tr'), cell = el('td'); cell.colSpan = columns.length; cell.append(empty(!connected ? '等待连接 CPA' : loading ? '正在读取记录' : error ? '记录读取失败' : '暂无运行记录', !connected ? '连接后显示后台已采集的真实请求。' : error ? '请刷新记录重试。' : '当前筛选范围内没有已保留的记录。')); row.append(cell); replace(body, [row]); }
+      const total = count(data?.total), current = count(data?.page) || readFilters().page, limit = count(data?.limit) || readFilters().limit, totalPages = total === null ? 1 : Math.max(1, Math.ceil(total / limit));
+      setText(pageInfo, total === null ? '尚未读取记录' : total ? '显示 ' + ((current - 1) * limit + 1) + '–' + Math.min(current * limit, total) + '，共 ' + total + (plugin ? ' 次调用' : ' 个用户请求') : '共 0 条记录');
+      pageSize.value = String(readFilters().limit); pageSize.disabled = !connected || loading; tableScroll.setAttribute('aria-busy', String(loading));
+      const numbers = [...new Set([1, current - 1, current, current + 1, totalPages])].filter(n => n > 0 && n <= totalPages).sort((a,b) => a-b), targets = [['‹', current - 1]];
+      numbers.forEach((n, i) => { if (i && n - numbers[i-1] > 1) targets.push(['…', null]); targets.push([String(n), n]); }); targets.push(['›', current + 1]);
+      replace(pages, targets.map(([label, target], index) => {
+        if (target === null) return key(el('span', 'rr-page-gap', label), 'gap:' + index);
+        const b = button(label, () => { closeDetail(false); readFilters().page = target; tableScroll.scrollTop = 0; void refresh(true); }, 'rr-page'); b.disabled = !connected || loading || target < 1 || target > totalPages;
+        b.setAttribute('aria-label', label === '‹' ? '上一页' : label === '›' ? '下一页' : '第 ' + label + ' 页'); if (target === current && /^\d/.test(label)) b.setAttribute('aria-current', 'page'); return key(b, label + ':' + target);
+      }));
+      setText(listHelp, plugin ? '点击记录查看调用详情。用量仅展示已报告值；同一操作可能包含多次调用。' : '点击记录查看分流原因与上游尝试。Token 仅展示已报告值，缓存读取包含在输入中；未采集项显示“—”。');
     }
     function addMetadata(record, plugin) {
       const metadata=el('dl','rr-metadata'); const entries=plugin?[['账号',account(record.account_id)],['模型',record.model||'—'],['触发原因',triggerName(record.trigger)],['创建时间',date(record.created_at,true)],['当前阶段',record.stage||'未记录'],['任务 ID',clippedID(record.task_id)]]:[['项目',projectLabel(record)],['模型',record.model||'未记录'],[record.status==='running'?'当前账号':'最终账号',record.status==='running'&&!record.account_id?'等待分配':account(record.account_id)],['会话',clippedID(record.session)],['总耗时',duration(record.latency_ms)]];for(const [label,value]of entries)metadata.append(pair(label,value));
@@ -379,8 +437,8 @@ nodes.push(section('为什么发送',[reason,el('p','rr-note',snapshot.recorded_
       const response=record.response||{},fields=el('dl','rr-response-fields');for(const [label,value]of [['执行阶段',record.stage||response.stage||'未记录'],['HTTP 状态',number(record.http_status||response.http_status)===null?'—':String(record.http_status||response.http_status)],['最后事件',response.event||'未记录'],['模型完成',response.completed===true?'已确认':response.completed===false?'未确认':'未记录']])fields.append(pair(label,value));const content=[fields];if(record.kind==='wake'){fields.append(pair('窗口状态',record.status==='verifying'?'仍在核实':record.status==='unknown'?'待核实':'请查看关联任务'));content.push(el('p','rr-note','模型完成与窗口启动分别确认。'));}if(response.error_message)content.push(el('p','rr-response-text',response.error_message));if(response.response_text)content.push(el('pre','rr-response-text',response.response_text));if(response.truncated)content.push(el('p','rr-note','响应摘要已截断'));nodes.push(section('响应与后续',content));if(record.attempts?.length)nodes.push(section('关联调用',renderAttempts(record),false));return nodes;
     }
     function renderDetail() {
-      if(!selected){replace(detailPanel,[empty('选择一条记录','查看执行账号、分流原因与逐次上游尝试。')]);detailPanel.classList.add('rr-detail-empty');return;}
-      detailPanel.classList.remove('rr-detail-empty');const record=mergeRecord(selected,selectedRevision,detail,detailRevision),plugin=page==='plugin';const content=key(el('div','rr-detail-content'),record.id),heading=el('div','rr-detail-heading');const title=el('h2','',plugin?kindName(record.kind):'请求详情');title.tabIndex=-1;heading.append(title,badge(record));const requestID=el('span','rr-request-id','请求 ID '+clippedID(record.request_id||record.id));requestID.title=record.request_id||record.id;heading.append(requestID);const close=button('×',()=>{selected=null;detail=null;copyFallbackValue='';gate.begin('detail');render();if(selectedOpener?.isConnected)selectedOpener.focus({preventScroll:true})},'rr-close');close.setAttribute('aria-label','关闭请求详情');heading.append(close);content.append(heading);
+      if(!selected){detailPanel.replaceChildren();return;}
+      const record=mergeRecord(selected,selectedRevision,detail,detailRevision),plugin=page==='plugin';const content=key(el('div','rr-detail-content'),record.id),heading=el('div','rr-detail-heading');const title=el('h2','',plugin?kindName(record.kind):'请求详情');title.id='rr-detail-title';title.tabIndex=-1;heading.append(title,badge(record));const requestID=el('span','rr-request-id','请求 ID '+clippedID(record.request_id||record.id));requestID.title=record.request_id||record.id;heading.append(requestID);const close=button('×',()=>closeDetail(),'rr-close');close.setAttribute('aria-label','关闭请求详情');heading.append(close);content.append(heading);
       if(recordStatus(record).label==='结果未知'){const warning=el('div','rr-safety');warning.append(icon('info'),el('div','','执行结果未知；只读核实原记录，请勿据此重复发送。'));content.append(warning);}
       content.append(addMetadata(record,plugin));
       if(detailError)content.append(el('p','rr-inline-error',detailError));
@@ -396,7 +454,7 @@ nodes.push(section('为什么发送',[reason,el('p','rr-note',snapshot.recorded_
         usageSection.classList.add('rr-usage-section'); content.append(usageSection);
       }
       const actions=el('div','rr-detail-actions'),copy=button('复制请求 ID',()=>copyID(record.request_id||record.id),'rr-button');copy.prepend(icon('copy'));copy.disabled=!record.id;actions.append(copy);
-      if(plugin&&record.task_id){const task=button('查看关联任务',()=>options.onTask?.(record.task_id,record.kind),'rr-button rr-primary-button');task.disabled=typeof options.onTask!=='function';actions.append(task);}else{const same=button('查看同会话请求',()=>{const filter=sameSessionFilter(record,filtersByPage.users);if(filter){Object.assign(filtersByPage.users,filter);options.onNavigate?.('users');show('users');updateFilterControls();void refresh(true)}},'rr-button rr-primary-button');same.disabled=!sameSessionFilter(record);if(same.disabled)same.title='缺少可核实的会话或 API Key 标识';actions.append(same);}
+      if(plugin&&record.task_id){const task=button('查看关联任务',()=>{closeDetail(false);options.onTask?.(record.task_id,record.kind)},'rr-button rr-primary-button');task.disabled=typeof options.onTask!=='function';actions.append(task);}else{const same=button('查看同会话请求',()=>{const filter=sameSessionFilter(record,filtersByPage.users);if(filter){closeDetail(false);Object.assign(filtersByPage.users,filter);options.onNavigate?.('users');show('users');updateFilterControls();void refresh(true)}},'rr-button rr-primary-button');same.disabled=!sameSessionFilter(record);if(same.disabled)same.title='缺少可核实的会话或 API Key 标识';actions.append(same);}
       const fallback=el('div','rr-copy-fallback');fallback.hidden=!copyFallbackValue;const input=el('input');input.value=copyFallbackValue;input.readOnly=true;input.setAttribute('aria-label','手动复制请求 ID');fallback.append(el('label','','复制请求 ID'),input);content.append(actions,fallback);replace(detailPanel,[content]);
     }
     async function copyID(id) { if(!id||!selected)return;const selectedID=selected.id,epoch=gate.epoch;try { if(window.isSecureContext&&window.navigator?.clipboard?.writeText){await window.navigator.clipboard.writeText(id);if(epoch===gate.epoch&&selected?.id===selectedID)options.onNotice?.('已复制请求 ID');return;} }catch{}if(epoch!==gate.epoch||selected?.id!==selectedID)return;const fallback=detailPanel.querySelector('.rr-copy-fallback'),input=fallback?.querySelector('input');if(fallback&&input){copyFallbackValue=id;fallback.hidden=false;input.value=id;input.focus();input.select();} }
@@ -411,22 +469,71 @@ nodes.push(section('为什么发送',[reason,el('p','rr-note',snapshot.recorded_
       matrix.append(el('p','rr-methodology','用户请求与上游尝试分别统计；尝试包含重试，未发起的请求不计入尝试。已知结果与未知结果分别保留，不将未知计作失败。'));content.push(matrix);replace(analysis,content);
     }
     function render() {renderCallerChoices();root.hidden=page==='tasks';workspace.hidden=page==='analysis';analysis.hidden=page!=='analysis';renderSummary();renderFeedback();if(page==='analysis')renderAnalysis();else if(page!=='tasks'){renderList();renderDetail();}notify();}
-    async function select(record,opener) {selectedOpener=opener;copyFallbackValue='';selected=record;selectedRevision=data?.view_revision??-1;detail=null;detailRevision=-1;detailError='';render();void loadDetail();if(window.matchMedia?.('(max-width: 1100px)').matches){const heading=detailPanel.querySelector('h2');heading?.scrollIntoView?.({block:'start'});heading?.focus?.({preventScroll:true});} }
+    function closeDetail(restoreFocus = true) {
+      const opener = selectedOpener;
+      detailController?.abort(); gate.begin('detail'); detailPending = null;
+      selected = null; detail = null; detailError = ''; copyFallbackValue = ''; selectedOpener = null;
+      if (detailPanel.open) detailPanel.close();
+      detailPanel.replaceChildren();
+      for (const row of body.children) row.classList.remove('rr-selected');
+      if (restoreFocus) (opener?.isConnected ? opener : tableScroll).focus({preventScroll:true});
+    }
+    function select(record, opener) {
+      selectedOpener = opener; copyFallbackValue = ''; selected = record; selectedRevision = data?.view_revision ?? -1;
+      detail = null; detailRevision = -1; detailError = ''; render();
+      if (!detailPanel.open) detailPanel.showModal();
+      detailPanel.scrollTop = 0; detailPanel.querySelector('h2')?.focus({preventScroll:true});
+      void loadDetail();
+    }
     function errorMessage(failure,detailFailure=false) {if(failure?.status===404)return '当前接入层尚未提供运行记录接口，请更新并重启 CPA 接入层。';if(failure?.status===401||failure?.status===403||failure?.code==='unauthorized')return '认证已失效，请重新连接。';if(failure?.message==='invalid_traffic_response')return '运行记录响应无法核实，请重新读取。';return detailFailure?'详情读取失败，保留最后已读取的记录。':'运行记录读取失败，保留最后已读取的数据。';}
-    async function refresh(explicit=false) {
-      if(disposed||!connected||page==='tasks')return;if(listPending&&!explicit)return listPending;listController?.abort(); listController = new AbortController(); const signal=listController.signal;const currentPage=page,ticket=gate.begin('list'),query=trafficQuery(page,readFilters());loading=true;if(!data)render();else renderFeedback();
-      const work=(async()=>{try{const payload=await options.request(query,{signal});validateEnvelope(payload,currentPage);if(disposed||!connected||page!==currentPage||!gate.accept(ticket,payload))return;data=payload;error='';rememberFacets(payload);if(currentPage!=='analysis'){readFilters().page=payload.page;const updated=selected&&payload.records.find(item=>item.id===selected.id);if(updated){selected=updated;selectedRevision=payload.view_revision;}else if(!selected&&payload.records.length){selected=payload.records[0];selectedRevision=payload.view_revision;detail=null;detailRevision=-1;void loadDetail();}}}catch(failure){if(disposed||ticket.epoch!==gate.epoch||page!==currentPage||gate.sequence.get('list')!==ticket.serial)return;error=errorMessage(failure);}finally{if(!disposed&&ticket.epoch===gate.epoch&&page===currentPage&&gate.sequence.get('list')===ticket.serial){loading=false;listPending=null;render();if(selected&&!detailPending)void loadDetail();}}})();listPending=work;return work;
+    async function refresh(explicit = false) {
+      if (disposed || !connected || page === 'tasks') return;
+      if (listPending && !explicit) return listPending;
+      listController?.abort();
+      listController = new AbortController();
+      const signal = listController.signal, currentPage = page, ticket = gate.begin('list');
+      const compact = page !== 'analysis' && options.compactLists?.();
+      const query = trafficQuery(page, readFilters()) + (compact ? '&type=list' : '');
+      loading = true;
+      if (data) renderFeedback(); else render();
+      const work = (async () => {
+        let updated;
+        try {
+          const payload = await options.request(query, {signal});
+          validateEnvelope(payload, currentPage);
+          if (disposed || !connected || page !== currentPage || !gate.accept(ticket, payload)) return;
+          data = payload; error = ''; rememberFacets(payload);
+          if (currentPage !== 'analysis') {
+            readFilters().page = payload.page;
+            updated = selected && payload.records.find(item => item.id === selected.id);
+            if (updated) { selected = updated; selectedRevision = payload.view_revision; }
+          }
+        } catch (failure) {
+          if (disposed || ticket.epoch !== gate.epoch || page !== currentPage || gate.sequence.get('list') !== ticket.serial) return;
+          error = errorMessage(failure);
+        } finally {
+          if (!disposed && ticket.epoch === gate.epoch && page === currentPage && gate.sequence.get('list') === ticket.serial) {
+            loading = false; listPending = null; render();
+            // Late usage can change attempts without changing the request timestamp.
+            const detailCurrent = currentPage === 'users' && updated && detail?.id === updated.id &&
+              detail.status === updated.status && detailRevision >= selectedRevision;
+            if (selected && !detailPending && (explicit || detailError || !detailCurrent)) void loadDetail();
+          }
+        }
+      })();
+      listPending = work;
+      return work;
     }
     async function loadDetail() {
       if(!connected||!selected||page==='tasks'||page==='analysis')return;const id=selected.id,currentPage=page,pendingKey=currentPage+':'+id;if(detailPending===pendingKey)return;const ticket=gate.begin('detail');detailPending=pendingKey;detailController?.abort();detailController=new AbortController();
-      try{const payload=await options.request(trafficQuery(page,{},id),{signal:detailController.signal});const record=validateEnvelope(payload,currentPage,true);if(disposed||!connected||page!==currentPage||selected?.id!==id||record.id!==id||!gate.accept(ticket,payload))return;detail=record;detailRevision=payload.view_revision;detailError='';renderDetail();}catch(failure){if(ticket.epoch===gate.epoch&&selected?.id===id&&page===currentPage){detailError=errorMessage(failure,true);renderDetail();}}finally{if(detailPending===pendingKey)detailPending=null;}
+      try{const payload=await options.request(trafficQuery(page,{},id),{signal:detailController.signal});const record=validateEnvelope(payload,currentPage,true);if(disposed||!connected||page!==currentPage||selected?.id!==id||record.id!==id||!gate.accept(ticket,payload))return;detail=record;detailRevision=payload.view_revision;detailError='';renderDetail();}catch(failure){if(ticket.epoch===gate.epoch&&gate.sequence.get('detail')===ticket.serial&&selected?.id===id&&page===currentPage){detailError=errorMessage(failure,true);renderDetail();}}finally{if(detailPending===pendingKey&&gate.sequence.get('detail')===ticket.serial)detailPending=null;}
     }
-    function show(next,reset=false) {closeCallerChoices();if(!['users','plugin','analysis','tasks'].includes(next))next='users';if(page!==next||reset){copyFallbackValue='';listController?.abort();detailController?.abort();gate.reset(gate.instance);data=null;selected=null;detail=null;detailRevision=-1;selectedRevision=-1;error='';detailError='';loading=false;listPending=null;detailPending=null;clearTimeout(timer);}page=next;root.dataset.recordPage=page;updateFilterControls();render();if(connected&&page!=='tasks')void refresh();}
+    function show(next,reset=false) {closeCallerChoices();closeDetail(false);columnsMenu.open=false;if(!['users','plugin','analysis','tasks'].includes(next))next='users';if(page!==next||reset){copyFallbackValue='';listController?.abort();detailController?.abort();gate.reset(gate.instance);data=null;selected=null;detail=null;detailRevision=-1;selectedRevision=-1;error='';detailError='';loading=false;listPending=null;detailPending=null;clearTimeout(timer);}page=next;root.dataset.recordPage=page;updateFilterControls();if(columnsByPage[page])renderColumns();render();if(connected&&page!=='tasks')void refresh();}
     function showCaller(id) {if(!connected||!safeText(id).trim())return false;Object.assign(filtersByPage.users,{search:'',project:'',caller:id,account:'',model:'',status:'',session:'',range:'all',page:1});options.onNavigate?.('users');show('users',true);return true;}
-    function disconnect() {closeCallerChoices();copyFallbackValue='';connected=false;listController?.abort();detailController?.abort();gate.reset(gate.instance);clearTimeout(timer);listPending=null;detailPending=null;loading=false;render();}
-    function setContext(value={}) {if(typeof value.callerIDs==='function')callerIDs=value.callerIDs;if(typeof value.callerKeyInfo==='function')callerInfo=value.callerKeyInfo;if(typeof value.displayCaller==='function'){callerDisplay=value.displayCaller;if(data)rememberFacets(data);if(!callerOpen)fields.caller.input.value=readFilters().caller?displayCaller(readFilters().caller):'';}if(typeof value.displayAccount==='function')accountDisplay=value.displayAccount;const instance=typeof value.instanceId==='string'&&value.instanceId?value.instanceId:gate.instance;if(instance!==gate.instance){copyFallbackValue='';listController?.abort();detailController?.abort();gate.reset(instance);data=null;selected=null;detail=null;detailError='';listPending=null;detailPending=null;knownFacets={projects:new Map(),callers:new Map(),accounts:new Map(),models:new Map()};}const prior=connected;if(typeof value.connected==='boolean')connected=value.connected;if(!connected&&prior)disconnect();else{render();if(connected&&!prior&&page!=='tasks')void refresh();}}
-    function destroy(){disposed=true;connected=false;listController?.abort();detailController?.abort();gate.reset();clearTimeout(timer);for(const remove of listeners)remove();root.replaceChildren();root.classList.remove('runtime-records');}
-    updateFilterControls();render();return {show,showCaller,refresh,disconnect,setContext,destroy};
+    function disconnect() {closeCallerChoices();closeDetail(false);copyFallbackValue='';connected=false;listController?.abort();detailController?.abort();gate.reset(gate.instance);clearTimeout(timer);listPending=null;detailPending=null;loading=false;render();}
+    function setContext(value={}) {if(typeof value.callerIDs==='function')callerIDs=value.callerIDs;if(typeof value.callerKeyInfo==='function')callerInfo=value.callerKeyInfo;if(typeof value.displayCaller==='function'){callerDisplay=value.displayCaller;if(data)rememberFacets(data);if(!callerOpen)fields.caller.input.value=readFilters().caller?displayCaller(readFilters().caller):'';}if(typeof value.displayAccount==='function')accountDisplay=value.displayAccount;const instance=typeof value.instanceId==='string'&&value.instanceId?value.instanceId:gate.instance;if(instance!==gate.instance){closeDetail(false);copyFallbackValue='';listController?.abort();detailController?.abort();gate.reset(instance);data=null;selected=null;detail=null;detailError='';listPending=null;detailPending=null;knownFacets={projects:new Map(),callers:new Map(),accounts:new Map(),models:new Map()};}const prior=connected;if(typeof value.connected==='boolean')connected=value.connected;if(!connected&&prior)disconnect();else{render();if(connected&&!prior&&page!=='tasks')void refresh();}}
+    function destroy(){closeDetail(false);disposed=true;connected=false;listController?.abort();detailController?.abort();gate.reset();clearTimeout(timer);for(const remove of listeners)remove();root.replaceChildren();root.classList.remove('runtime-records');}
+    updateFilterControls();renderColumns();render();return {show,showCaller,refresh,disconnect,setContext,destroy};
   }
 
   const exported={mount,callerLabel,projectLabel,reportedTokenTotal,recordStatus,pluginStatus,reasonName,reasonExplanation,triggerName,kindName,formatNumber,duration,localRange,trafficQuery,validateEnvelope,VersionGate,mergeRecord,matrixView,sameSessionFilter,matrixDrillFilter};

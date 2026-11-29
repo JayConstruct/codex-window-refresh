@@ -17,7 +17,7 @@ curl -fSL -H 'Cache-Control: no-cache' https://raw.githubusercontent.com/JayCons
 Codeman 使用默认用户服务 `codeman-web.service` 时，一条命令安装本版客户端、配置入口并重启 Codeman：
 
 ```sh
-curl -fSL --retry 3 https://raw.githubusercontent.com/JayConstruct/codex-window-refresh/v0.2.0-rc.39/scripts/install-client.sh -o /tmp/cwr-client-install.sh && bash /tmp/cwr-client-install.sh --codeman-dir "$HOME/.codeman" && systemctl --user restart codeman-web.service
+curl -fSL --retry 3 https://raw.githubusercontent.com/JayConstruct/codex-window-refresh/v0.2.0-rc.40/scripts/install-client.sh -o /tmp/cwr-client-install.sh && bash /tmp/cwr-client-install.sh --codeman-dir "$HOME/.codeman" && systemctl --user restart codeman-web.service
 ```
 
 使用其他启动方式时，仅运行安装器，再通过原来的管理方式重启 Codeman。
@@ -138,7 +138,9 @@ cwr-codex --status
 
 `auto` 不改变登录方式或请求路由。未登记任何地址时直接运行 Codex，不进行额外检测或添加项目头；已登记地址时，通过本地 `codex app-server` 的 `config/read` 读取配置层及本次 `-c` 覆盖，最多等待四秒，不创建对话或发送模型请求。只有自定义提供商的完整地址匹配登记值才加头，内置提供商均不加头。协议、主机、端口、路径均参与匹配；标准端口、主机大小写和末尾斜杠会规范化。地址不能带凭据、查询参数、片段或 URL 编码；官方 `openai.com`、`chatgpt.com`、`chat.com` 及其子域不可登记。登记表示用户确认它是 CPA，不会根据提供商名称、未知域名或服务端响应猜测。
 
-当前 Codex app-server 不接受 CLI 的 `--profile`，因此遇到显式或默认 profile、本地模型、远程服务、提供商受组织策略控制、单独指定 `model_catalog_url`、配置读取失败或地址不匹配时，`auto` 保留原生启动参数且不新增项目头。显式 `cpa` 模式在上述情况明确报错并停止，避免误以为调度已开启。使用 profile 的用户若需要项目调度，应先使用不带 profile 的已登记 CPA 配置；不会通过手动解析 TOML 猜测 profile 的生效结果。
+提供商可以显式设置标准 CPA 模型目录：`model_catalog_url` 必须与规范化后的 `base_url + "/models"` 完全匹配，例如 `base_url = "http://127.0.0.1:8317/v1"` 对应 `model_catalog_url = "http://127.0.0.1:8317/v1/models"`。匹配后将模型目录地址一并固定在本次启动参数中。其他主机、协议、端口或路径，以及带凭据、查询参数、片段的模型目录均不通过检查。CPA 模式会显示模型目录的具体拒绝原因；没有地址匹配项与多个候选分别报错。
+
+当前 Codex app-server 不接受 CLI 的 `--profile`，因此遇到显式或默认 profile、本地模型、远程服务、提供商受组织策略控制、模型目录未通过上述检查、配置读取失败或地址不匹配时，`auto` 保留原生启动参数且不新增项目头。显式 `cpa` 模式在上述情况明确报错并停止，避免误以为调度已开启。使用 profile 的用户若需要项目调度，应先使用不带 profile 的已登记 CPA 配置；不会通过手动解析 TOML 猜测 profile 的生效结果。
 
 这项保护限制的是本客户端新增的项目头，不会移除用户自己在配置或参数中写入的请求头，也不控制已登记 CPA 的重定向及上游转发规则。切换为官方配置后，自动模式直接使用原生 Codex；如果希望即使原配置仍指向 CPA 也强制使用官方登录，可选择下面的 `official` 模式。
 
@@ -180,6 +182,14 @@ cwr-codex --set-mode cpa
 只有可信且新鲜的五小时、周额度及 permission 证据获得额度排序优先；新鲜耗尽证据排除账号，额度未知或过期仍以 CPA 提供的可用候选为准。账号身份与额度新鲜度分开保存，过期额度不会拆掉有效绑定。原生桥只读取内存，每次选号不访问数据库、不主动查询上游。后台每两秒更新快照；十秒未续期时停止使用旧额度排序，继续由插件基于内存绑定、宿主可用候选和本地并发选号，已知兑换保护继续保留。额度证据默认最长有效五分钟，仍需开启合适的自动额度查询以持续获得优先调度。
 
 并发保护包含按宿主 `selection_id` 建立的短暂预约、账号选定后的活动请求以及完成释放。同一次选号重试不会重复预约。预约十五秒过期，缺失完成的活动记录最长保留十分钟；总共最多 4096 项在途记录，达到上限拒绝新选号，不覆盖活动记录。它是基于生命周期观测的本地保护，不提供跨进程、跨插件的原子执行租约。绑定账号繁忙或正在兑换时返回 `scheduler_busy`，不为了并发临时换掉该绑定。
+
+### 五小时余额提前换号
+
+在“账号调度 → 会话与分配策略”开启业务账号调度后，可以分别设置两个剩余百分比。默认在当前账号五小时额度剩余 **10%** 时准备备用账号，在剩余 **5%** 时尝试切换，两条边界都包含等号。调度设置 API 中对应的字段为 `standby_query_percent` 和 `early_switch_percent`。已有设置缺少这两个字段时也使用上述默认值。提前换号填 **0** 可同时关闭备用查询和提前换号。
+
+准备期间继续使用当前账号。若本次请求的可用候选中已有新鲜观测确认余额高于换号阈值，直接复用该观测。否则后台按候选顺序逐个执行只读额度查询，遵守自动查询排除时段，并与同一凭据正在等待或执行的查询合并。查询记录显示“备用账号额度查询”。
+
+到达换号阈值后，下一次选号优先使用已确认充足的可用备用账号，并将会话绑定到它。正在执行的请求继续完成，显式指定账号沿用指定值。若备用账号的余额也低、尚未核实或已达并发上限，仍按当前账号的额度与并发限制接单。实际切换可在分流记录中查看“五小时余额提前换号”。启用此功能需要配套更新独立后台和原生桥，并重启 CPA。
 
 ## 插件会话粘性
 

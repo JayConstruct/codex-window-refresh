@@ -472,23 +472,31 @@ def read_route(codex, directory, arguments, cpa_urls=None, required_provider=Non
 
         def route(identity):
             if identity in ("openai", "ollama", "lmstudio", "amazon-bedrock", "amazon-bedrock-runtime", "gcp"):
-                return identity, None
+                return identity, None, None
             definition = providers.get(identity)
             if not valid_provider(identity) or not isinstance(definition, dict):
                 raise ValueError("Codex 提供商定义不可用")
+            url = cpa_url(definition.get("base_url"))
+            catalog = None
             if definition.get("model_catalog_url"):
-                raise ValueError("提供商单独指定了模型目录地址，无法确认请求头仅发送给 CPA")
-            return identity, cpa_url(definition.get("base_url"))
+                try:
+                    catalog = cpa_url(definition["model_catalog_url"])
+                except ValueError:
+                    raise ValueError("模型目录地址必须是 CPA 完整 API 地址下的 /models，且不能包含凭据、查询参数或片段") from None
+                if catalog != url + "/models":
+                    raise ValueError("模型目录地址必须是 CPA 完整 API 地址下的 /models，无法确认请求头仅发送给 CPA")
+            return identity, url, catalog
 
         if cpa_urls is None:
             return route(provider)
-        candidates = []
+        candidates, rejected = [], {}
         for identity in dict.fromkeys((provider, *providers)):
             if required_provider is not None and identity != required_provider:
                 continue
             try:
                 candidate = route(identity)
-            except ValueError:
+            except ValueError as error:
+                rejected[identity] = error
                 continue
             if candidate[1] in cpa_urls:
                 if identity == provider:
@@ -498,6 +506,15 @@ def read_route(codex, directory, arguments, cpa_urls=None, required_provider=Non
         # select a different provider and then let a later -c undo our choice.
         if any(re.match(r'''^(?:(?:-c|--config)=?)?\s*["']?model_provider["']?\s*=''', value) for value in options):
             raise ValueError("CPA 模式与原生 model_provider 参数冲突，请移除冲突参数")
+        if not candidates:
+            if required_provider is not None and required_provider not in providers:
+                raise ValueError("指定的 CPA 提供商未定义，请检查 --provider 或客户端保存的 provider")
+            reason = rejected.get(required_provider or provider)
+            if reason is None and len(rejected) == 1:
+                reason = next(iter(rejected.values()))
+            if reason is not None:
+                raise reason
+            raise ValueError("未找到与已登记 CPA 完整地址匹配的提供商，请检查配置及 --trust-cpa-url 登记地址")
         if len(candidates) != 1:
             raise ValueError("无法唯一确定已登记 CPA 提供商，请检查配置或使用 --provider 指定")
         return candidates[0]
@@ -520,12 +537,13 @@ def scheduling_route(args, directory, arguments):
         return None
     try:
         if args.mode == "cpa":
-            provider, url = read_route(args.codex, directory, arguments, cpa_urls=urls, required_provider=args.provider)
+            route = read_route(args.codex, directory, arguments, cpa_urls=urls, required_provider=args.provider)
         else:
-            provider, url = read_route(args.codex, directory, arguments)
+            route = read_route(args.codex, directory, arguments)
+        provider, url, _catalog = route
         if url not in urls or args.provider is not None and provider != args.provider:
             raise ValueError("生效提供商或完整地址未匹配已登记 CPA")
-        return provider, url
+        return route
     except (OSError, ValueError, TypeError) as error:
         if args.mode == "cpa":
             raise ValueError("无法确认 CPA 连接：" + str(error) + "；请检查已登记地址、profile 和提供商，未启动 Codex") from None
@@ -546,9 +564,11 @@ def command(args):
     route = scheduling_route(args, directory, extra)
     if route is None:
         return [*argv, *extra]
-    provider, url = route
+    provider, url, catalog = route
     # Pin the validated route so later config file changes cannot redirect these headers.
     argv += ["-c", "model_provider=" + json.dumps(provider), "-c", f"model_providers.{provider}.base_url=" + json.dumps(url)]
+    if catalog is not None:
+        argv += ["-c", f"model_providers.{provider}.model_catalog_url=" + json.dumps(catalog)]
     project = args.project
     root, automatic = directory_project(directory)
     if not project:

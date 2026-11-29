@@ -139,7 +139,7 @@ func TestTaskHistoryHTTPPaginationFiltersCountsAndNoSideEffects(t *testing.T) {
 func TestTaskHistoryHTTPRejectsInvalidAndRepeatedParameters(t *testing.T) {
 	service, _, source := historyService(t)
 	invalid := []string{
-		"unknown=1", "page=0", "page=-1", "page=1.5", "page=9999999999999999999999999", "limit=0", "limit=101", "limit=no",
+		"unknown=1", "account_id=", "account_id=x&account_id=x", "page=0", "page=-1", "page=1.5", "page=9999999999999999999999999", "limit=0", "limit=101", "limit=no",
 		"type=generation", "source=internal", "status=sending", "trigger=unknown", "search=%00", "search=%FF", "search=%ZZ", "search=x;type=query",
 		"search=" + strings.Repeat("x", 257), "search=" + strings.Repeat("x", 4097),
 		"from=garbage", "to=2026-10-19T00:00:00", "from=2026-10-20T00:00:00Z&to=2026-10-19T00:00:00Z",
@@ -158,6 +158,84 @@ func TestTaskHistoryHTTPRejectsInvalidAndRepeatedParameters(t *testing.T) {
 	}
 	if page := requestHistory(t, service, ""); page.Total != 0 || page.Page != 1 || page.Limit != 10 || page.StatusCounts.All != 0 {
 		t.Fatalf("empty history contract: %+v", page)
+	}
+	assertNoWakeReadsOrSends(t, source)
+}
+
+func TestCompactReadsExactAccountMembershipAndJobPages(t *testing.T) {
+	service, db, source := historyService(t)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const id = "team+account@01"
+	for _, account := range []string{id, id + "-extra"} {
+		exec("INSERT INTO accounts(id,auth_index,status,updated_at) VALUES(?,?,'available','now')", account, account)
+	}
+	for job, target := range map[string]string{"single": id, "other": id + "-extra", "batch": ""} {
+		exec("INSERT INTO jobs(id,idempotency_key,request_hash,target,phase,created_at,updated_at) VALUES(?,?,?,?,'failed','now','now')", job, job, job, target)
+	}
+	for i := 0; i < 23; i++ {
+		phase, code := "completed", ""
+		if i == 0 {
+			phase, code = "failed", "quota_query_timeout"
+		}
+		exec("INSERT INTO job_items(job_id,account_id,phase,error_code) VALUES('batch',?,?,?)", fmt.Sprintf("member-%02d", i), phase, code)
+	}
+	exec("INSERT INTO job_items(job_id,account_id,phase) VALUES('batch',?,'completed')", id)
+	for _, account := range []string{id, id + "-extra"} {
+		exec(`INSERT INTO wake_jobs(id,account_id,auth_index,binding,reason,cycle,phase,scheduled_at,created_at,updated_at)
+ VALUES(?,?,'idx','binding','manual','cycle','completed','earlier','earlier','earlier')`, "wake-"+account, account)
+	}
+
+	get := func(path string, result any) {
+		t.Helper()
+		response := request(service, "GET", "/api/v2/"+path, "", "")
+		if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), result) != nil {
+			t.Fatal(path, response.Code, response.Body.String())
+		}
+	}
+	for _, target := range []string{id, "team"} {
+		var accounts store.AccountPage
+		get("accounts?account_id="+url.QueryEscape(target), &accounts)
+		if accounts.Total != len(accounts.Accounts) || accounts.FilterTotal != accounts.Total || target == id && (len(accounts.Accounts) != 1 || accounts.Accounts[0].ID != id) || target != id && len(accounts.Accounts) != 0 {
+			t.Fatal("inexact account result", target, accounts)
+		}
+	}
+	accountTasks := requestHistory(t, service, "account_id="+url.QueryEscape(id))
+	if accountTasks.Total != 3 || accountTasks.StatusCounts.Failed != 2 || accountTasks.StatusCounts.Completed != 1 || len(accountTasks.Records) != 3 || accountTasks.Records[0].JobID != "single" || accountTasks.Records[1].JobID != "batch" || accountTasks.Records[2].JobID != "wake-"+id {
+		t.Fatal("account tasks lost batch membership or matched another account", accountTasks)
+	}
+	var summary store.JobSummaryPage
+	get("jobs?kind=summaries&job_id=batch,absent,single", &summary)
+	if len(summary.Jobs) != 2 || summary.Jobs[0].ID != "single" || summary.Jobs[1].ID != "batch" {
+		t.Fatal("summary ID selection", summary)
+	}
+	counts := store.JobCounts{Total: 24, Completed: 23, Failed: 1}
+	if summary.Jobs[1].JobCounts != counts || summary.Jobs[1].ErrorCode != "quota_query_timeout" {
+		t.Fatal(summary.Jobs[1])
+	}
+	for _, page := range []int{1, 2, 9} {
+		var job store.Job
+		get(fmt.Sprintf("jobs?job_id=batch&page=%d", page), &job)
+		if job.Counts == nil || *job.Counts != counts || job.ItemPage != min(page, 2) || job.Revision != summary.Revision || job.ErrorCode != "quota_query_timeout" {
+			t.Fatal("job page lost full progress", job)
+		}
+		if page == 1 && (len(job.Items) != 20 || job.Items[0].AccountID != "member-00") || page > 1 && (len(job.Items) != 4 || job.Items[0].AccountID != "member-20" || job.Items[3].AccountID != id) {
+			t.Fatal("job page members", page, job.Items)
+		}
+	}
+	var legacy store.Job
+	var failures store.Job
+	get("jobs?job_id=batch&page=2&status=failed", &failures)
+	if failures.ItemStatus != "failed" || failures.ItemPage != 1 || len(failures.Items) != 1 || failures.Items[0].AccountID != "member-00" || failures.Counts == nil || *failures.Counts != counts {
+		t.Fatal("failed items and full job progress", failures)
+	}
+	get("jobs?job_id=batch", &legacy)
+	if len(legacy.Items) != counts.Total || legacy.Counts != nil {
+		t.Fatal("legacy job contract changed")
 	}
 	assertNoWakeReadsOrSends(t, source)
 }

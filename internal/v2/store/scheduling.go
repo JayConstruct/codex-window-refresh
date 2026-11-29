@@ -64,7 +64,17 @@ func (s *Store) SaveScheduling(ctx context.Context, expected uint64, c policy.Sc
 		}
 		result.Revision++
 		_, err = tx.ExecContext(ctx, "INSERT INTO scheduling_settings VALUES(1,?,?) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,config=excluded.config", result.Revision, string(raw))
-		return err
+		if err != nil {
+			return err
+		}
+		if old.Config.Enabled && old.Config.EarlySwitchPercent > 0 && (!c.Enabled || c.EarlySwitchPercent == 0) {
+			q, err := readQuerySettings(ctx, tx)
+			if err != nil {
+				return err
+			}
+			return cancelDisabledQueries(ctx, tx, q.Config)
+		}
+		return nil
 	})
 	return result, err
 }
@@ -86,9 +96,13 @@ type RoutingSnapshot struct {
 }
 
 type RoutingIdentity struct {
-	ID      string `json:"id"`
-	Binding string `json:"binding"`
-	Status  string `json:"status"`
+	ID                 string   `json:"id"`
+	Binding            string   `json:"binding"`
+	Status             string   `json:"status"`
+	FiveHourRemaining  *float64 `json:"five_hour_remaining,omitempty"`
+	FiveHourValidUntil int64    `json:"five_hour_valid_until,omitempty"`
+	StandbyPending     bool     `json:"standby_pending,omitempty"`
+	StandbyRetryAt     int64    `json:"standby_retry_at,omitempty"`
 }
 
 func (s *Store) RoutingSnapshot(ctx context.Context, at time.Time) (RoutingSnapshot, error) {
@@ -111,22 +125,37 @@ func (s *Store) RoutingSnapshot(ctx context.Context, at time.Time) (RoutingSnaps
 	}
 	// Identity validity is independent of quota freshness. An expired quota
 	// snapshot removes optimization priority, never an otherwise usable binding.
-	identities, err := tx.QueryContext(ctx, `SELECT a.id,b.binding,a.status,COALESCE(a.quota,'') FROM accounts a JOIN account_bindings b ON b.account_id=a.id WHERE a.status!='removed' AND b.binding!='' ORDER BY a.id LIMIT 10000`)
+	identities, err := tx.QueryContext(ctx, `SELECT a.id,b.binding,a.status,COALESCE(a.quota,''),COALESCE(t.phase,''),COALESCE(t.updated_at,''),COALESCE(t.attempts,0)
+ FROM accounts a JOIN account_bindings b ON b.account_id=a.id
+ LEFT JOIN query_timers t ON t.account_id=a.id AND t.binding=b.binding AND t.kind='standby_query' WHERE a.status!='removed' AND b.binding!='' ORDER BY a.id LIMIT 10000`)
 	if err != nil {
 		return result, err
 	}
 	for identities.Next() {
 		var id RoutingIdentity
-		var raw string
-		if err = identities.Scan(&id.ID, &id.Binding, &id.Status, &raw); err != nil {
+		var raw, phase, updated string
+		var attempts int
+		if err = identities.Scan(&id.ID, &id.Binding, &id.Status, &raw, &phase, &updated, &attempts); err != nil {
 			identities.Close()
 			return result, err
 		}
-		result.Identities = append(result.Identities, id)
 		var q quota.Snapshot
-		if json.Unmarshal([]byte(raw), &q) == nil && q.Binding == id.Binding && routingExhausted(q, settings.Config.QuotaMaxAgeSeconds, at) {
-			result.Exhausted = append(result.Exhausted, id.ID)
+		if json.Unmarshal([]byte(raw), &q) == nil && q.Binding == id.Binding {
+			if settings.Config.Enabled && settings.Config.EarlySwitchPercent > 0 {
+				id.FiveHourRemaining, id.FiveHourValidUntil = routingFiveHour(q, settings.Config.QuotaMaxAgeSeconds, at)
+			}
+			if routingExhausted(q, settings.Config.QuotaMaxAgeSeconds, at) {
+				result.Exhausted = append(result.Exhausted, id.ID)
+			}
 		}
+		id.StandbyPending = phase == "queued" || phase == "running" || phase == "blocked"
+		if stamp, err := time.Parse(time.RFC3339Nano, updated); err == nil {
+			retry := nextQueryAttempt(phase, stamp, attempts, time.Duration(settings.Config.QuotaMaxAgeSeconds)*time.Second, standbyReset(q, id.Binding))
+			if retry.After(at) {
+				id.StandbyRetryAt = retry.Unix()
+			}
+		}
+		result.Identities = append(result.Identities, id)
 	}
 	err = identities.Err()
 	identities.Close()
@@ -187,6 +216,32 @@ func (s *Store) RoutingSnapshot(ctx context.Context, at time.Time) (RoutingSnaps
 		result.Accounts = append(result.Accounts, a)
 	}
 	return result, rows.Err()
+}
+
+// Five-hour observations have their own watermark. A newer weekly or card
+// observation cannot refresh an older five-hour balance.
+func routingFiveHour(q quota.Snapshot, maxAge int, at time.Time) (*float64, int64) {
+	w := q.FiveHour
+	if w == nil || w.Remaining == nil || w.Remaining.Unit != "percent" || w.Remaining.Value < 0 || w.Remaining.Value > 100 {
+		return nil, 0
+	}
+	// A full unused window can have an unconfirmed activation state while
+	// its reported remaining percentage is still known.
+	if w.State != core.WindowActive && w.State != core.WindowInactive && !(w.State == core.WindowUnknown && w.Remaining.Value == 100 && w.ResetAt.After(at)) {
+		return nil, 0
+	}
+	stamp := q.Fields["five_hour"].ObservedAt
+	if stamp.IsZero() {
+		stamp = q.ObservedAt
+	}
+	until := stamp.Add(time.Duration(maxAge) * time.Second)
+	if (w.State == core.WindowActive || !w.ResetAt.IsZero()) && w.ResetAt.Before(until) {
+		until = w.ResetAt
+	}
+	if stamp.After(at.Add(time.Second)) || !until.After(at) {
+		return nil, 0
+	}
+	return &w.Remaining.Value, until.Unix()
 }
 
 func routingExhausted(q quota.Snapshot, maxAge int, at time.Time) bool {

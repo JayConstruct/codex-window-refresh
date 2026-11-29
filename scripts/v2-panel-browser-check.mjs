@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {trafficFixture} from './fixtures/v2-traffic.mjs';
+import {checkRecords} from './checks/v2-records.mjs';
 import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -18,6 +19,7 @@ const projectsOnly = process.env.CWR_PROJECTS_ONLY === '1';
 const quotaStatusOnly = process.env.CWR_QUOTA_STATUS_ONLY === '1';
 const authOnly = process.env.CWR_AUTH_ONLY === '1';
 const callerNamesOnly = process.env.CWR_CALLER_NAMES_ONLY === '1';
+const recordsOnly = process.env.CWR_RECORDS_ONLY === '1';
 const callerKey = 'fixture-client-caller-key', hash = value => createHash('sha256').update(value).digest('hex');
 let callerKeyPresent = true;
 let runningTrafficAccount = null;
@@ -39,7 +41,7 @@ let schedulingRevision = 0;
 let observedProjects = [];
 let resetCardsFixture = null;
 let quotaAvailableFixture;
-let schedulingConfig = {enabled:false,prefer_reset:true,quota_max_age_seconds:300,session_ttl_seconds:1800,max_inflight:2,projects:[],cards:{enabled:false,auto_consume:false,poll_seconds:900,expiry_seconds:86400,force_before_seconds:1800,min_used_percent:80}};
+let schedulingConfig = {enabled:false,prefer_reset:true,standby_query_percent:10,early_switch_percent:5,quota_max_age_seconds:300,session_ttl_seconds:1800,max_inflight:2,projects:[],cards:{enabled:false,auto_consume:false,poll_seconds:900,expiry_seconds:86400,force_before_seconds:1800,min_used_percent:80}};
 let modelConfig = {default_model: '', default_prompt: '你好，请用一句简短的中文问候回复。', five_hour_model: '', five_hour_prompt: '', weekly_model: '', weekly_prompt: '', generation_prompt: '生成简短、自然、适合日常问候的中文短句，避免重复。', prompt_mode: 'fixed', phrases: []};
 const generations = new Map();
 let wakeCapable = false, wakeRevision = 0, wakeConflictOnce = false;
@@ -380,7 +382,7 @@ try {
       }
       if (resource === 'overview') {
         json(response, 200, {...identity(), version: '0.2.0-rc.27', schema_version:12, query_timeout_seconds:15, retention:{history_seconds:604800,terminal_jobs:10000}, accounts_revision: accountsRevision, query_settings: {revision: settingsRevision, config: queryConfig}, read_only: true, query_concurrency: 8,
-          capabilities: {quota_query: true, passive_quota: true, model_execution: wakeCapable, wake_settings: wakeCapable, automatic_wake: wakeCapable, inventory_sync: true, query_settings: true, automatic_quota_query: true, randomized_quota_query: true, model_settings: true, prompt_generation: true, generation_accounts: true, prompt_generation_providers: ['codex', 'antigravity'], editable_generation_prompt: true}, activity: {connected: true},
+          capabilities: {compact_panel_reads: recordsOnly, quota_query: true, passive_quota: true, model_execution: wakeCapable, wake_settings: wakeCapable, automatic_wake: wakeCapable, inventory_sync: true, query_settings: true, automatic_quota_query: true, randomized_quota_query: true, model_settings: true, prompt_generation: true, generation_accounts: true, prompt_generation_providers: ['codex', 'antigravity'], editable_generation_prompt: true}, activity: {connected: true},
           inventory: {status: 'ready', last_success_at: overviewObservedAt}, dashboard: {total: process.env.CWR_DESIGN_REVIEW==='1'?18:24, enabled:process.env.CWR_DESIGN_REVIEW==='1'?16:22, available: process.env.CWR_DESIGN_REVIEW==='1'?16:20, disabled: 2, unavailable: 2, capacity: process.env.CWR_DESIGN_REVIEW==='1'?12:16, quota_available:quotaAvailableFixture, unknown_quota: 4, unknown_enabled:process.env.CWR_DESIGN_REVIEW==='1'?1:2,quota_exhausted:process.env.CWR_DESIGN_REVIEW==='1'?3:2,five_hour_exhausted:process.env.CWR_DESIGN_REVIEW==='1'?2:1,weekly_exhausted:1,errors: 2,
             tasks: {active: process.env.CWR_DESIGN_REVIEW==='1'?2:3, querying: 2}, recent_jobs: fixtureJobs, active_jobs: fixtureJobs,
             recent_events: [{kind: 'quota_query', at: overviewObservedAt, account_id: 'codex-07', phase: 'running'}, {kind: 'quota_query', at: overviewObservedAt, account_id: '', phase: 'queued'}, {kind: 'inventory', at: overviewObservedAt, phase: 'ready'}]}}); return;
@@ -730,9 +732,9 @@ try {
     await settleRefresh();
   }
   async function assertForegroundPollingCadence() {
-    const phases = fixtureJobs.map(job => job.phase);
+    const tasks = [...fixtureJobs, ...jobs.values(), ...wakeJobs.values()], phases = tasks.map(job => job.phase);
     try {
-      fixtureJobs.forEach(job => { job.phase = 'completed'; });
+      tasks.forEach(job => { job.phase = 'completed'; });
       await evaluate('window.dispatchEvent(new Event("focus"))');
       await settleRefresh();
       const idleAt = Date.now();
@@ -740,7 +742,7 @@ try {
       const idleElapsed = Date.now() - idleAt;
       assert.ok(idleElapsed >= 4200 && idleElapsed <= 7500, 'Idle foreground polling lost its five-second cadence: ' + idleElapsed);
       console.log('Autorefresh native idle foreground poll after ' + idleElapsed + ' ms.');
-    } finally { fixtureJobs.forEach((job, index) => { job.phase = phases[index]; }); }
+    } finally { tasks.forEach((job, index) => { job.phase = phases[index]; }); }
     await evaluate('window.dispatchEvent(new Event("focus"))');
     await settleRefresh();
     const activeAt = Date.now();
@@ -949,7 +951,17 @@ try {
   await waitFor(() => evaluate('document.getElementById("login-section")?.hidden && document.getElementById("accounts")?.rows.length === 6'), 'Dashboard did not auto-connect');
   await evaluate('document.fonts.ready.then(() => true)');
   checks: {
+  if (recordsOnly) {
+    await checkRecords({evaluate, cdp, waitFor, screenshot, networkRequests});
+    assert.equal(posts.length, 0); assert.equal(patches.length, 0);
+    assert.equal(exceptions.length, 0, JSON.stringify(exceptions)); assert.equal(pageErrors.length, 0, JSON.stringify(pageErrors));
+    break checks;
+  }
   if (callerNamesOnly) {
+    async function openRequestDetail() {
+      await waitFor(() => evaluate(`!!document.querySelector('.rr-table tbody tr[data-rr-key="request-01"]')&&!document.querySelector('[aria-label="每页记录数"]').disabled`), 'Request list did not settle before opening details');
+      await evaluate(`document.querySelector('.rr-table tbody tr[data-rr-key="request-01"]').click()`);
+    }
     const storageKey = 'api-key-names:v1:' + origin + '/cpa';
     const fingerprint = hash(JSON.stringify(['api-key-name', origin + '/cpa', callerKey]));
     const label = '办公室 / <img src=x onerror=alert(1)>';
@@ -971,6 +983,7 @@ try {
     await saveCallerName(label);
     const saved = await evaluate(`localStorage.getItem(${JSON.stringify(storageKey)})`);
     await evaluate(`document.querySelector('[data-page=history]').click();document.querySelector('[data-record-page=users]').click()`);
+    await openRequestDetail();
     await waitFor(() => evaluate(`document.querySelector('.rr-metadata')?.textContent.includes(${JSON.stringify(label)})`), 'CPA name did not reach request details');
     await waitFor(() => evaluate(`document.querySelectorAll('.rr-attempt').length===2`), 'Routing detail did not load its recorded attempts');
     assert.equal(await evaluate(`document.querySelector('.rr-routing-reason .rr-reason-copy').textContent`), '原账号出现故障，改用这个账号。');
@@ -990,10 +1003,11 @@ try {
     const maskedKey = 'fixt••••••••-key';
     assert.equal(await evaluate(`document.querySelector('.rr-table tbody').textContent.includes(${JSON.stringify(maskedKey)})`), true);
     assert.equal(await evaluate(`document.querySelector('.rr-key-metadata').textContent.includes(${JSON.stringify(maskedKey)})`), true);
-    assert.equal(await evaluate(`document.querySelector('.rr-table thead').textContent.includes('API Key / 模型')`), true);
+    assert.equal(await evaluate(`Array.from(document.querySelectorAll('.rr-table thead th')).some(cell=>cell.textContent==='API Key')&&Array.from(document.querySelectorAll('.rr-table thead th')).some(cell=>cell.textContent==='模型')`), true);
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.rr-metadata dt')).map(node=>node.textContent).filter(text=>text==='API Key'||text==='调用方')`), ['API Key'], 'Request detail repeated its API Key identity');
     assert.equal(await evaluate(`document.querySelector('.rr-key-metadata').textContent.split(${JSON.stringify(label)}).length`), 2, 'API Key name was duplicated or omitted in detail');
     assert.equal(await evaluate(`document.querySelector('.runtime-records').innerHTML.includes(${JSON.stringify(callerKey)})`), false, 'Unmasked client key reached the DOM');
+    await evaluate(`document.querySelector('.rr-close').click()`);
     await evaluate(`document.querySelector('[aria-label="API Key 筛选"]').focus();document.querySelector('[aria-label="API Key 筛选"]').click()`);
     await waitFor(() => evaluate(`document.querySelector('#rr-facet-caller [data-caller-id="${callerID}"] strong')?.textContent===${JSON.stringify(label)}`), 'Named picker option did not open');
     assert.equal(await evaluate(`document.querySelector('#rr-facet-caller [data-caller-id="${callerID}"] code')?.textContent`), maskedKey);
@@ -1008,7 +1022,7 @@ try {
     assert.ok(networkRequests.some(request => new URL(request.url).searchParams.get('caller') === unusedCallerID), 'Picker sent a label instead of caller identity');
     assert.equal(networkRequests.some(request => new URL(request.url).searchParams.get('caller') === '4321'), false, 'Typing a picker query issued a caller filter');
     await evaluate(`(()=>{const input=document.querySelector('[aria-label="API Key 筛选"]');input.click();input.value=${JSON.stringify(label)};input.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('#rr-facet-caller [data-caller-id="${callerID}"]').click();})()`);
-    await waitFor(() => evaluate(`document.querySelector('.rr-key-metadata')?.textContent.includes(${JSON.stringify(label)})`), 'Picker failed to restore named key');
+    await waitFor(() => evaluate(`document.querySelector('.rr-table tbody')?.textContent.includes(${JSON.stringify(label)})`), 'Picker failed to restore named key');
     await evaluate(`(()=>{const input=document.querySelector('[aria-label="API Key 筛选"]');input.click();input.value='未提交的搜索';input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));})()`);
     assert.equal(await evaluate(`document.querySelector('[aria-label="API Key 筛选"]').value`), label, 'Escape did not restore the selected key');
     assert.equal(await evaluate(`document.querySelector('[aria-label="API Key 筛选"]').getAttribute('aria-expanded')`), 'false');
@@ -1022,11 +1036,11 @@ try {
     await evaluate(`document.querySelector('#rr-facet-caller [data-caller-id="${unusedCallerID}"]').click()`);
     await waitFor(() => evaluate(`document.querySelector('.rr-pagination')?.textContent.includes('共 0 条记录')`), 'Same-name selection did not use its exact identity');
     await evaluate(`document.querySelector('[aria-label="API Key 筛选"]').click();document.querySelector('#rr-facet-caller [data-caller-id=""]').click()`);
-    await waitFor(() => evaluate(`document.querySelector('.rr-table tbody tr')?.cells.length===6`), 'Clearing the Key filter did not restore records');
+    await waitFor(() => evaluate(`document.querySelector('.rr-table tbody tr')?.cells.length===11`), 'Clearing the Key filter did not restore records');
     assert.equal(await evaluate(`document.querySelector('[aria-label="API Key 筛选"]').value`), '');
     await saveCallerName(label);
     await evaluate(`document.querySelector('[aria-label="API Key 筛选"]').click();document.querySelector('#rr-facet-caller [data-caller-id="${callerID}"]').click()`);
-    await waitFor(() => evaluate(`document.querySelector('.rr-key-metadata')?.textContent.includes(${JSON.stringify(label)})`), 'Named identity did not restore after picker tests');
+    await waitFor(() => evaluate(`document.querySelector('.rr-table tbody')?.textContent.includes(${JSON.stringify(label)})`), 'Named identity did not restore after picker tests');
     assert.equal(await evaluate(`document.querySelectorAll('.runtime-records img').length`), 0, 'Local label was interpreted as HTML');
     await evaluate(`document.querySelector('[data-record-page=analysis]').click()`);
     await waitFor(() => evaluate(`Array.from(document.querySelectorAll('.rr-segment-button')).some(button=>button.textContent==='API Key'&&!button.disabled)`), 'Caller matrix did not load');
@@ -1041,6 +1055,7 @@ try {
       assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'), true, 'Caller label overflowed the page');
       await screenshot('caller-names-' + width + '.png');
     }
+    await openRequestDetail();
     const editedLabel = '开发笔记本 <b>工作用</b>';
     await evaluate(`document.querySelector('.rr-rename-caller').click()`);
     await waitFor(() => evaluate(`document.getElementById('caller-name-dialog').open`), 'Caller name dialog did not open');
@@ -1068,7 +1083,7 @@ try {
     assert.equal(callerLookups.length, lookups, 'Deleting names fetched client keys again');
     assert.equal(await evaluate(`document.querySelector('.rr-key-metadata').textContent.includes(${JSON.stringify(maskedKey)})`), true, 'Unnamed key disappeared');
     assert.equal(await evaluate(`document.querySelector('.rr-key-metadata').textContent.split(${JSON.stringify(maskedKey)}).length`), 2, 'Unnamed key was repeated in detail');
-    assert.equal(await evaluate(`Array.from(document.querySelectorAll('.rr-table tbody tr')).filter(row=>row.cells[2]?.textContent.includes(${JSON.stringify(maskedKey)})).every(row=>row.cells[2].textContent.split(${JSON.stringify(maskedKey)}).length===2)`), true, 'Unnamed key was repeated in a request row');
+    assert.equal(await evaluate(`Array.from(document.querySelectorAll('.rr-table tbody tr')).filter(row=>row.querySelector('[data-column=caller]')?.textContent.includes(${JSON.stringify(maskedKey)})).every(row=>row.querySelector('[data-column=caller]').textContent.split(${JSON.stringify(maskedKey)}).length===2)`), true, 'Unnamed key was repeated in a request row');
     assert.equal(await evaluate(`document.querySelector('[aria-label="API Key 筛选"]').value`), maskedKey, 'Active filter did not follow the cleared name');
     assert.equal(await evaluate(`document.querySelector('.runtime-records').textContent.includes(${JSON.stringify(callerID.slice(7, 15))})`), false, 'Matched key still displayed its internal digest');
     await evaluate(`document.querySelector('.rr-rename-caller').click();document.getElementById('caller-name-value').value='临时名称';document.getElementById('caller-name-save').click()`);
@@ -1086,7 +1101,7 @@ try {
     assert.equal(await evaluate(`document.getElementById('header-query').hidden&&document.getElementById('sync').hidden`), true);
     assert.equal(await evaluate(`document.querySelector('[data-view=keys]').innerHTML.includes(${JSON.stringify(callerKey)})||document.querySelector('[data-view=keys]').innerHTML.includes(${JSON.stringify(unusedCallerKey)})`), false);
     await evaluate(`document.querySelectorAll('.caller-key-requests')[0].click()`);
-    await waitFor(() => evaluate(`document.body.dataset.page==='history'&&document.querySelector('[aria-label="记录时间范围"]').value==='all'&&document.querySelector('.rr-table tbody tr')?.cells.length===6`), 'Key shortcut did not open all retained user requests');
+    await waitFor(() => evaluate(`document.body.dataset.page==='history'&&document.querySelector('[aria-label="记录时间范围"]').value==='all'&&document.querySelector('.rr-table tbody tr')?.cells.length===11`), 'Key shortcut did not open all retained user requests');
     const shortcutQuery = new URL(networkRequests.filter(request => { const url = new URL(request.url); return url.pathname.endsWith('/traffic') && url.searchParams.get('kind') === 'users' && !url.searchParams.has('id'); }).at(-1).url).searchParams;
     assert.equal(shortcutQuery.get('caller'), callerID); assert.equal(shortcutQuery.get('page'), '1');
     for (const name of ['search','project','account','model','status','session','from','to']) assert.equal(shortcutQuery.has(name), false, 'Key shortcut retained stale filter ' + name);
@@ -1114,15 +1129,16 @@ try {
     await evaluate(`document.querySelector('[data-page=history]').click();document.querySelector('[data-record-page=users]').click()`);
     await evaluate(`document.querySelector('[aria-label="API Key 筛选"]').click();document.querySelector('#rr-facet-caller [data-caller-id="${callerID}"]').click()`);
     await evaluate(`document.getElementById('refresh').click()`);
+    await openRequestDetail();
     await waitFor(() => evaluate(`!!document.querySelector('.rr-key-metadata')&&!document.querySelector('.rr-rename-caller')&&!document.querySelector('.rr-key-metadata').textContent.includes(${JSON.stringify(maskedKey)})`), 'Deleted CPA key remained editable');
     assert.equal(await evaluate(`document.querySelector('.rr-key-metadata').textContent.includes(${JSON.stringify('未匹配 Key · ' + callerID.slice(7, 15))})`), true, 'Unmatched historical key lost its distinct fallback');
     runningTrafficAccount = '';
     await evaluate(`document.getElementById('refresh').click()`);
-    await waitFor(() => evaluate(`document.querySelector('.rr-table tbody tr')?.cells[3]?.textContent==='等待分配'&&document.querySelector('.rr-metadata')?.textContent.includes('当前账号')`), 'Running request without a selection was not shown as waiting');
+    await waitFor(() => evaluate(`document.querySelector('.rr-table tbody tr')?.querySelector('[data-column=account]')?.textContent==='等待分配'&&document.querySelector('.rr-metadata')?.textContent.includes('当前账号')`), 'Running request without a selection was not shown as waiting');
     runningTrafficAccount = 'codex-02';
     await evaluate(`document.getElementById('refresh').click()`);
-    await waitFor(() => evaluate(`document.querySelector('.rr-table tbody tr')?.cells[3]?.textContent==='codex-02'&&Array.from(document.querySelectorAll('.rr-metadata .rr-pair')).some(row=>row.querySelector('dt')?.textContent==='当前账号'&&row.querySelector('dd')?.textContent==='codex-02')`), 'Running request did not show its current selected account');
-    assert.equal(await evaluate(`document.querySelector('.rr-table tbody tr').cells[5].textContent`), '执行中等待执行结果');
+    await waitFor(() => evaluate(`document.querySelector('.rr-table tbody tr')?.querySelector('[data-column=account]')?.textContent==='codex-02'&&Array.from(document.querySelectorAll('.rr-metadata .rr-pair')).some(row=>row.querySelector('dt')?.textContent==='当前账号'&&row.querySelector('dd')?.textContent==='codex-02')`), 'Running request did not show its current selected account');
+    assert.equal(await evaluate(`document.querySelector('.rr-table tbody tr').querySelector('[data-column=result]').textContent`), '执行中等待执行结果');
     await waitFor(() => evaluate(`document.querySelector('.rr-detail').textContent.includes('已选定账号，尚无执行结果。')`), 'Running selection was presented as a finished attempt');
     assert.equal(await evaluate(`document.querySelectorAll('.rr-attempt').length`), 0, 'Running selection invented usage attempts');
     for (const width of [1586, 390]) {
@@ -1132,7 +1148,7 @@ try {
     }
     runningTrafficAccount = 'codex-07';
     await evaluate(`document.getElementById('refresh').click()`);
-    await waitFor(() => evaluate(`document.querySelector('.rr-table tbody tr')?.cells[3]?.textContent==='codex-07'&&Array.from(document.querySelectorAll('.rr-metadata .rr-pair')).some(row=>row.querySelector('dt')?.textContent==='当前账号'&&row.querySelector('dd')?.textContent==='codex-07')`), 'Retry did not update the running account');
+    await waitFor(() => evaluate(`document.querySelector('.rr-table tbody tr')?.querySelector('[data-column=account]')?.textContent==='codex-07'&&Array.from(document.querySelectorAll('.rr-metadata .rr-pair')).some(row=>row.querySelector('dt')?.textContent==='当前账号'&&row.querySelector('dd')?.textContent==='codex-07')`), 'Retry did not update the running account');
     await waitFor(() => evaluate(`Array.from(document.querySelectorAll('.rr-routing-evidence .rr-pair')).some(row=>row.querySelector('dt')?.textContent==='候选账号数'&&row.querySelector('dd')?.textContent==='2')`), 'Running request showed the previous account scheduling evidence');
     runningTrafficAccount = null;
     await evaluate(`document.getElementById('refresh').click()`);
@@ -1808,7 +1824,7 @@ try {
     await waitFor(() => evaluate('document.getElementById("error").textContent === ""'), 'Successful refresh did not clear the toast error state');
   }
   await cdp('Emulation.setDeviceMetricsOverride', {width: 1586, height: 992, deviceScaleFactor: 1, mobile: false});
-  const historyReads = () => reads.filter(path => path.includes('/task-history?'));
+  const historyReads = () => reads.filter(path => path.includes('/task-history?') && !path.endsWith('/task-history?status=running&limit=6'));
   const latestHistory = () => new URL(historyReads().at(-1), origin);
   async function historyFilter(id, value, event = 'change') {
     const before = historyReads().length;
@@ -1853,7 +1869,7 @@ try {
   await waitFor(() => evaluate('document.getElementById("history-refresh").getAttribute("aria-busy")==="false"'), 'Persisted history did not finish loading');
   assert.ok((await assertHistoryData()).total > 20, 'History fixture does not exercise real pagination');
   assert.deepEqual(await evaluate('Array.from(document.getElementById("history-trigger").options).map(option=>option.value).sort()'),
-    ['', 'manual_single', 'manual_batch', 'periodic', 'five_hour_expiry', 'weekly_expiry', 'initial_sync', 'wake_preflight', 'wake_verification', 'manual', 'five_hour_reset', 'weekly_reset', 'daily'].sort(), 'Trigger menu differs from the real backend contract');
+    ['', 'manual_single', 'manual_batch', 'standby_query', 'periodic', 'five_hour_expiry', 'weekly_expiry', 'initial_sync', 'wake_preflight', 'wake_verification', 'manual', 'five_hour_reset', 'weekly_reset', 'daily'].sort(), 'Trigger menu differs from the real backend contract');
   for (const status of ['skipped', 'cancelled']) {
     const result = await historyStatus(status);
     assert.ok(result.records.length > 0, 'Missing fixture for ' + status);
@@ -2369,7 +2385,7 @@ try {
   if (server) await new Promise(resolve => server.close(resolve));
   await rm(temporary, {recursive: true, force: true, maxRetries: 5, retryDelay: 200});
 }
-if (!callerNamesOnly && !authOnly && !autorefreshOnly && !schedulingOnly && !projectsOnly && !quotaStatusOnly && process.env.CWR_DESIGN_REVIEW !== '1') {
+if (!recordsOnly && !callerNamesOnly && !authOnly && !autorefreshOnly && !schedulingOnly && !projectsOnly && !quotaStatusOnly && process.env.CWR_DESIGN_REVIEW !== '1') {
   console.log('Original V2 fixture verified 20 non-sync POSTs, six sync notifications and five direct CPA PATCHes; starting isolated automatic-refresh fixture after browser cleanup.');
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url)], {env: {...process.env, CWR_AUTOREFRESH_ONLY: '1'}, stdio: 'inherit'});
   const result = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', (code, signal) => resolve({code, signal})); });
@@ -2387,5 +2403,8 @@ if (!callerNamesOnly && !authOnly && !autorefreshOnly && !schedulingOnly && !pro
   const callerChild = spawn(process.execPath, [fileURLToPath(import.meta.url)], {env: {...process.env, CWR_CALLER_NAMES_ONLY:'1', CWR_SCREENSHOT_DIR:join(output,'caller-names')}, stdio:'inherit'});
   const callerResult = await new Promise((resolve,reject)=>{callerChild.once('error',reject);callerChild.once('exit',(code,signal)=>resolve({code,signal}));});
   assert.equal(callerResult.code,0,'Isolated caller names Chromium fixture failed: '+JSON.stringify(callerResult));
-  console.log('V2 full, automatic-refresh, project-matching, quota status, auto-login and caller names Chromium fixtures all passed.');
+  const recordsChild = spawn(process.execPath, [fileURLToPath(import.meta.url)], {env: {...process.env, CWR_RECORDS_ONLY:'1', CWR_SCREENSHOT_DIR:join(output,'records')}, stdio:'inherit'});
+  const recordsResult = await new Promise((resolve,reject)=>{recordsChild.once('error',reject);recordsChild.once('exit',(code,signal)=>resolve({code,signal}));});
+  assert.equal(recordsResult.code,0,'Isolated records Chromium fixture failed: '+JSON.stringify(recordsResult));
+  console.log('V2 full, automatic-refresh, project-matching, quota status, auto-login, caller names and records Chromium fixtures all passed.');
 }

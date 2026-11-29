@@ -31,6 +31,14 @@ func (s *Store) AccountPage(ctx context.Context, after string, limit int, expect
 }
 
 func (s *Store) AccountPageFiltered(ctx context.Context, after string, limit int, expected *uint64, search, status string) (AccountPage, error) {
+	return s.accountPage(ctx, after, limit, expected, search, status, false)
+}
+
+func (s *Store) AccountByID(ctx context.Context, id string) (AccountPage, error) {
+	return s.accountPage(ctx, "", 1, nil, id, "all", true)
+}
+
+func (s *Store) accountPage(ctx context.Context, after string, limit int, expected *uint64, search, status string, exact bool) (AccountPage, error) {
 	page := AccountPage{Accounts: []Account{}}
 	if limit < 1 || limit > 500 || len(search) > 256 {
 		return page, errors.New("invalid_account_filter")
@@ -39,6 +47,9 @@ func (s *Store) AccountPageFiltered(ctx context.Context, after string, limit int
 		return s.accountEvidencePage(ctx, after, limit, expected, search, status)
 	}
 	filter := "status!='removed' AND instr(lower(id),lower(?))>0"
+	if exact {
+		filter = "status!='removed' AND id=?"
+	}
 	switch status {
 	case "", "all":
 	case "disabled":
@@ -66,14 +77,16 @@ func (s *Store) AccountPageFiltered(ctx context.Context, after string, limit int
 	if expected != nil && *expected != page.AccountsRevision {
 		return page, ErrViewChanged
 	}
-	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM accounts WHERE status!='removed'").Scan(&page.Total); err != nil {
-		return page, err
-	}
-	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM accounts WHERE "+filter, search).Scan(&page.FilterTotal); err != nil {
-		return page, err
-	}
-	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM accounts WHERE "+filter+" AND id<=?", search, after).Scan(&page.Offset); err != nil {
-		return page, err
+	if !exact {
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM accounts WHERE status!='removed'").Scan(&page.Total); err != nil {
+			return page, err
+		}
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM accounts WHERE "+filter, search).Scan(&page.FilterTotal); err != nil {
+			return page, err
+		}
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM accounts WHERE "+filter+" AND id<=?", search, after).Scan(&page.Offset); err != nil {
+			return page, err
+		}
 	}
 	rows, err := tx.QueryContext(ctx, "SELECT id,auth_index,status,"+accountDisplayStatusSQL+","+accountStatusObservedAtSQL+",COALESCE(quota,''),COALESCE(observed_at,'') FROM accounts WHERE "+filter+" AND id>? ORDER BY id LIMIT ?", search, after, limit+1)
 	if err != nil {
@@ -95,6 +108,12 @@ func (s *Store) AccountPageFiltered(ctx context.Context, after string, limit int
 		return page, err
 	}
 	rows.Close()
+	if exact {
+		page.Total, page.FilterTotal = len(page.Accounts), len(page.Accounts)
+		if page.Total == 0 {
+			return page, tx.Commit()
+		}
+	}
 	settings, err := readQuerySettings(ctx, tx)
 	if err != nil {
 		return page, err

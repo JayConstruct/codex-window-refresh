@@ -23,7 +23,7 @@ func (s *Store) AccountPageSorted(ctx context.Context, after string, limit int, 
 	return s.accountEvidencePage(ctx, after, limit, expected, search, status, order)
 }
 
-// Evidence filters share quotaAvailable with the display availability metric. Filtering runs
+// Evidence filters share snapshotAvailable with the display availability metric. Filtering runs
 // within the same read transaction as the revision and pagination counters.
 func (s *Store) accountEvidencePage(ctx context.Context, after string, limit int, expected *uint64, search, status string, orders ...string) (AccountPage, error) {
 	page := AccountPage{Accounts: []Account{}}
@@ -51,7 +51,15 @@ func (s *Store) accountEvidencePage(ctx context.Context, after string, limit int
 		return page, err
 	}
 	at, needle := time.Now(), strings.ToLower(search)
-	filtered := []Account{}
+	order := ""
+	if len(orders) > 0 {
+		order = orders[0]
+	}
+	type rankedAccount struct {
+		Account
+		rank float64
+	}
+	filtered := []rankedAccount{}
 	for rows.Next() {
 		var account Account
 		var raw string
@@ -63,10 +71,10 @@ func (s *Store) accountEvidencePage(ctx context.Context, after string, limit int
 		if !strings.Contains(strings.ToLower(account.ID), needle) {
 			continue
 		}
-		usable := quotaAvailable([]byte(raw), at)
-		match := status == "usable" && account.Status == "available" && usable
+		snapshot := decodeQuotaSnapshot([]byte(raw))
+		match := status == "usable" && account.Status == "available" && snapshotAvailable(snapshot, at)
 		if status == "quota_unknown" {
-			known, _ := quotaState([]byte(raw), at)
+			known, _ := snapshotState(snapshot, at)
 			match = account.Status != "disabled" && account.DisplayStatus != "quota_exhausted" && account.DisplayStatus != "quota_restricted" && (!known || account.Status != "available")
 		}
 		if status == "" || status == "all" || status == "available" && account.DisplayStatus == "available" || status == "disabled" && account.Status == "disabled" || status == "unavailable" && account.Status != "available" && account.Status != "disabled" || status == "attention" && account.DisplayStatus != "available" && account.DisplayStatus != "disabled" || status == "quota_exhausted" && account.DisplayStatus == status || status == "quota_restricted" && account.DisplayStatus == status {
@@ -78,52 +86,15 @@ func (s *Store) accountEvidencePage(ctx context.Context, after string, limit int
 		if raw != "" {
 			account.Quota = json.RawMessage(raw)
 		}
-		filtered = append(filtered, account)
+		filtered = append(filtered, rankedAccount{account, accountRank(account, snapshot, order, at)})
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return page, err
 	}
-	order := ""
-	if len(orders) > 0 {
-		order = orders[0]
-	}
-	amount := func(account Account) float64 {
-		var snapshot quota.Snapshot
-		if json.Unmarshal(account.Quota, &snapshot) != nil {
-			return math.Inf(1)
-		}
-		window := snapshot.FiveHour
-		if order == "weekly" {
-			window = snapshot.Weekly
-		}
-		if window == nil || window.Remaining == nil || window.Remaining.Unit != "percent" || math.IsNaN(window.Remaining.Value) || math.IsInf(window.Remaining.Value, 0) || window.Remaining.Value < 0 || window.Remaining.Value > 100 {
-			return math.Inf(1)
-		}
-		return window.Remaining.Value
-	}
-	if order == "five_hour" || order == "weekly" {
-		sort.SliceStable(filtered, func(i, j int) bool { return amount(filtered[i]) < amount(filtered[j]) })
-	}
-	if order == "attention" {
-		weight := func(account Account) int {
-			known, _ := quotaState(account.Quota, at)
-			if account.Status != "disabled" && account.DisplayStatus != "quota_exhausted" && account.DisplayStatus != "quota_restricted" && (!known || account.Status != "available") {
-				return 0
-			}
-			switch account.DisplayStatus {
-			case "available":
-				return 2
-			case "disabled":
-				return 3
-			case "quota_exhausted", "quota_restricted":
-				return 1
-			default:
-				return 0
-			}
-		}
-		sort.SliceStable(filtered, func(i, j int) bool { return weight(filtered[i]) < weight(filtered[j]) })
+	if order != "" {
+		sort.SliceStable(filtered, func(i, j int) bool { return filtered[i].rank < filtered[j].rank })
 	}
 	page.FilterTotal = len(filtered)
 	if after != "" {
@@ -141,7 +112,9 @@ func (s *Store) accountEvidencePage(ctx context.Context, after string, limit int
 		}
 	}
 	end := min(page.Offset+limit, len(filtered))
-	page.Accounts = append(page.Accounts, filtered[page.Offset:end]...)
+	for _, row := range filtered[page.Offset:end] {
+		page.Accounts = append(page.Accounts, row.Account)
+	}
 	if end < len(filtered) && len(page.Accounts) > 0 {
 		page.Next = page.Accounts[len(page.Accounts)-1].ID
 	}
@@ -156,4 +129,34 @@ func (s *Store) accountEvidencePage(ctx context.Context, after string, limit int
 		}
 	}
 	return page, tx.Commit()
+}
+
+func accountRank(account Account, snapshot *quota.Snapshot, order string, at time.Time) float64 {
+	if order == "attention" {
+		known, _ := snapshotState(snapshot, at)
+		if account.Status != "disabled" && account.DisplayStatus != "quota_exhausted" && account.DisplayStatus != "quota_restricted" && (!known || account.Status != "available") {
+			return 0
+		}
+		switch account.DisplayStatus {
+		case "available":
+			return 2
+		case "disabled":
+			return 3
+		case "quota_exhausted", "quota_restricted":
+			return 1
+		default:
+			return 0
+		}
+	}
+	if order == "" || snapshot == nil {
+		return math.Inf(1)
+	}
+	window := snapshot.FiveHour
+	if order == "weekly" {
+		window = snapshot.Weekly
+	}
+	if window == nil || window.Remaining == nil || window.Remaining.Unit != "percent" || math.IsNaN(window.Remaining.Value) || math.IsInf(window.Remaining.Value, 0) || window.Remaining.Value < 0 || window.Remaining.Value > 100 {
+		return math.Inf(1)
+	}
+	return window.Remaining.Value
 }

@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +98,88 @@ func TestTrafficLegacyEmptyCompletionsStayOutsideUserHistory(t *testing.T) {
 	}
 }
 
+func TestTrafficDetailMatchesNewestVisibleRawIDWithoutDecodingOtherRequests(t *testing.T) {
+	st := openTest(t)
+	for _, item := range []struct{ id, bridge, rawID, stamp, model string }{
+		{"first", "a", "shared", "01", "first-model"},
+		{"second", "b", "shared", "02", "second-model"},
+		{"catalog", "c", "shared", "03", ""},
+	} {
+		r := TrafficRecord{ID: item.id, RequestID: item.rawID, Model: item.model}
+		_, err := st.db.Exec(`INSERT INTO traffic_requests(id,bridge_instance,request_id,model,created_at,updated_at,data) VALUES(?,?,?,?,?,?,?)`,
+			item.id, item.bridge, item.rawID, item.model, item.stamp, item.stamp, mustTrafficJSON(r))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.db.Exec(`INSERT INTO traffic_requests(id,bridge_instance,request_id,model,created_at,updated_at,data)
+ VALUES('other','a','unrelated','model','04','04','invalid json')`); err != nil {
+		t.Fatal(err)
+	}
+	for input, want := range map[string]string{"shared": "second", "first": "first"} {
+		page, err := st.Traffic(context.Background(), TrafficFilter{ID: input})
+		if err != nil || page.Record == nil || page.Record.ID != want || page.Coverage.UnclassifiedRequests != 1 {
+			t.Fatal(input, page.Record, page.Coverage, err)
+		}
+	}
+}
+
+func trafficBenchmarkStore(b *testing.B) *Store {
+	b.Helper()
+	st, err := Open(filepath.Join(b.TempDir(), "state"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { st.Close() })
+	_, err = st.db.Exec(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<50000)
+ INSERT INTO traffic_requests(id,bridge_instance,request_id,model,created_at,updated_at,data)
+ SELECT 'r'||i,'bridge','raw'||i,'model','01','01',json_object('id','r'||i,'request_id','raw'||i,'model','model') FROM ids;
+ INSERT INTO traffic_attempts(id,bridge_instance,request_id,executed,created_at,updated_at,data)
+ SELECT 'a'||id,'bridge',id,1,'01','01',json_object('id','a'||id,'executed',json('true')) FROM traffic_requests`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	return st
+}
+
+func BenchmarkTrafficUserList(b *testing.B) {
+	st := trafficBenchmarkStore(b)
+	for _, name := range []string{"legacy", "cold", "repeat"} {
+		b.Run(name, func(b *testing.B) {
+			filter := TrafficFilter{Kind: "users", Limit: 20, ListOnly: name != "legacy"}
+			if name == "repeat" {
+				if _, err := st.Traffic(context.Background(), filter); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if name == "cold" {
+					st.trafficListCache = nil
+				}
+				p, err := st.Traffic(context.Background(), filter)
+				if err != nil || len(p.Records) != 20 || p.Total != 50000 || p.Summary.Attempts != 50000 {
+					b.Fatal(p.Total, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkTrafficUserDetail(b *testing.B) {
+	st := trafficBenchmarkStore(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		page, err := st.Traffic(context.Background(), TrafficFilter{ID: "r25000"})
+		if err != nil || page.Record == nil || page.Record.AttemptCount != 1 {
+			b.Fatal(page.Record, err)
+		}
+	}
+	b.StopTimer()
+}
+
 func TestResolveTrafficCallersMatchesStoredIdentityWithoutWriting(t *testing.T) {
 	s, other := openTest(t), openTest(t)
 	ctx := context.Background()
@@ -166,10 +250,17 @@ func TestTrafficFailoverCorrelationReplayAndPrivacy(t *testing.T) {
 	if detail.Record == nil || len(detail.Record.Attempts) != 2 || detail.Record.Attempts[0].InputTokens != nil || detail.Record.CachedTokens != nil {
 		t.Fatalf("missing observations were manufactured: %+v", detail.Record)
 	}
-	for _, filter := range []TrafficFilter{{Account: "a"}, {Search: "project_preference"}, {Session: r.Session}} {
+	for _, filter := range []TrafficFilter{{}, {Account: "a"}, {Search: "project_preference"}, {Session: r.Session}, {Project: "project-a"}, {Model: "fixture-model"}} {
 		p, err = s.Traffic(ctx, filter)
 		if err != nil || p.Total != 1 {
 			t.Fatalf("attempt-aware filter %+v: %+v %v", filter, p, err)
+		}
+		filter.ListOnly = true
+		for i := 0; i < 2; i++ {
+			compact, err := s.Traffic(ctx, filter)
+			if err != nil || !reflect.DeepEqual(compact.Records, p.Records) || compact.Summary != p.Summary || !reflect.DeepEqual(compact.Facets, p.Facets) || len(compact.Projects) != 0 {
+				t.Fatalf("compact mismatch: %+v, %+v, %v", compact, p, err)
+			}
 		}
 	}
 	var raw string
@@ -196,6 +287,63 @@ func TestTrafficFailoverCorrelationReplayAndPrivacy(t *testing.T) {
 	}
 }
 
+func TestTrafficListPagesRefreshAfterLateUsageRenamesAndRetention(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	apply := func(after uint64, entries ...events.Event) {
+		t.Helper()
+		if _, err := s.ApplyEvents(ctx, batch(after, entries...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(f TrafficFilter) TrafficPage {
+		t.Helper()
+		legacy, err := s.Traffic(ctx, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.ListOnly = true
+		p, err := s.Traffic(ctx, f)
+		if err != nil || p.Total != legacy.Total || p.Page != legacy.Page || p.Summary != legacy.Summary || !reflect.DeepEqual(p.Facets, legacy.Facets) || !reflect.DeepEqual(p.Records, legacy.Records) {
+			t.Fatal("compact and full reads differ", p, legacy, err)
+		}
+		return p
+	}
+	apply(0,
+		trafficEvent(1, "started", "older", events.Traffic{Phase: "started", Model: "m", Project: "p"}),
+		trafficEvent(2, "account_selected", "older", events.Traffic{Phase: "selected", AccountID: "a", SelectionID: "s"}),
+		trafficEvent(3, "completed", "older", events.Traffic{Phase: "completed", Status: "succeeded", AccountID: "a"}),
+		trafficEvent(4, "completed", "newer", events.Traffic{Phase: "completed", Status: "succeeded", Model: "m"}))
+	filter := TrafficFilter{Limit: 1, Page: 1}
+	if p := read(filter); p.Total != 2 || p.Records[0].RequestID != "newer" || p.Summary.Attempts != 0 {
+		t.Fatal(p)
+	}
+	filter.Page = 2
+	if p := read(filter); p.Records[0].RequestID != "older" || p.Records[0].InputTokens != nil {
+		t.Fatal(p)
+	}
+	apply(4, trafficEvent(5, "traffic", "late", events.Traffic{Phase: "usage", Status: "completed", AccountID: "a", SelectionID: "s", ExecutionID: "late", InputTokens: number(7)}))
+	if p := read(filter); p.Summary.Attempts != 1 || p.Records[0].InputTokens == nil || *p.Records[0].InputTokens != 7 {
+		t.Fatal("missing late usage", p)
+	}
+	filter.Search = "新项目"
+	if p := read(filter); p.Total != 0 {
+		t.Fatal(p)
+	}
+	if _, err := s.db.Exec("INSERT INTO routing_projects VALUES('p','新项目','now','now') ON CONFLICT(project) DO UPDATE SET name=excluded.name"); err != nil {
+		t.Fatal(err)
+	}
+	if p := read(filter); p.Page != 1 || p.Total != 1 || p.Facets.Projects[0].Name != "新项目" {
+		t.Fatal("stale search after project rename", p)
+	}
+	if err := s.Prune(ctx, time.Now().Add(8*24*time.Hour), DefaultRetention()); err != nil {
+		t.Fatal(err)
+	}
+	if p := read(filter); p.Total != 0 {
+		t.Fatal("stale search after retention", p)
+	}
+}
+
 func TestTrafficRunningRequestShowsCurrentSelectionBeforeUsage(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()
@@ -207,7 +355,7 @@ func TestTrafficRunningRequestShowsCurrentSelectionBeforeUsage(t *testing.T) {
 	}
 	read := func(account, reason string, attempts int) TrafficRecord {
 		t.Helper()
-		page, err := s.Traffic(ctx, TrafficFilter{Kind: "users", Account: account})
+		page, err := s.Traffic(ctx, TrafficFilter{Kind: "users", Account: account, ListOnly: true})
 		if err != nil || page.Total != 1 || len(page.Records) != 1 {
 			t.Fatalf("running account filter: %+v %v", page, err)
 		}
@@ -271,6 +419,10 @@ func TestTrafficCompletedSelectionWithoutUsageDoesNotInventExecution(t *testing.
 	page, err := s.Traffic(ctx, TrafficFilter{})
 	if err != nil || page.Total != 1 || page.Records[0].AccountID != "" || page.Summary.Attempts != 0 || page.Records[0].Attempted {
 		t.Fatalf("completion without execution invented final account: %+v %v", page, err)
+	}
+	page, err = s.Traffic(ctx, TrafficFilter{ListOnly: true, Account: "a"})
+	if err != nil || page.Total != 0 {
+		t.Fatal("compact filter matched an unexecuted terminal selection", page, err)
 	}
 }
 
@@ -341,6 +493,12 @@ func TestTrafficRejectDoesNotManufactureAnExecutionAndRetentionIsIndependent(t *
 	p, err := s.Traffic(ctx, TrafficFilter{})
 	if err != nil || p.Summary.Attempts != 0 || p.Records[0].Status != "not_sent" || p.Records[0].AccountID != "" {
 		t.Fatal(p, err)
+	}
+	for status, total := range map[string]int{"not_sent": 1, "failed": 0} {
+		page, err := s.Traffic(ctx, TrafficFilter{ListOnly: true, Status: status})
+		if err != nil || page.Total != total || len(page.Records) != total {
+			t.Fatal("compact status filter ignored routing rejection", status, page, err)
+		}
 	}
 	if err = s.Prune(ctx, time.Now().Add(8*24*time.Hour), DefaultRetention()); err != nil {
 		t.Fatal(err)

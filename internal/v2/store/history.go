@@ -15,6 +15,7 @@ import (
 var ErrInvalidTaskHistoryFilter = errors.New("invalid_task_history_filter")
 
 type TaskHistoryFilter struct {
+	AccountID string
 	Search    string
 	Type      string
 	Source    string
@@ -85,8 +86,7 @@ type TaskHistoryPage struct {
 	Summary      TaskHistorySummary      `json:"summary"`
 }
 
-const taskHistorySQL = `WITH tasks AS (
- SELECT j.id AS job_id,'query' AS type,
+const queryHistoryRows = `SELECT j.id AS job_id,'query' AS type,
  CASE WHEN COALESCE(p.automatic,0)=1 OR COALESCE(NULLIF(p.trigger,''),CASE WHEN j.target='' THEN 'manual_batch' ELSE 'manual_single' END)
  NOT IN ('manual_single','manual_batch') THEN 'automatic' ELSE 'manual' END AS source,
  COALESCE(NULLIF(p.trigger,''),CASE WHEN j.target='' THEN 'manual_batch' ELSE 'manual_single' END) AS trigger,
@@ -99,17 +99,28 @@ const taskHistorySQL = `WITH tasks AS (
  CASE WHEN j.phase IN ('completed','failed','cancelled') THEN j.updated_at ELSE '' END AS finished_at,
  COALESCE(NULLIF(j.error_code,''),(SELECT i.error_code FROM job_items i WHERE i.job_id=j.id AND i.phase='failed' ORDER BY i.account_id LIMIT 1),'') AS error_code,
  '' AS hold_reason,COALESCE(p.automatic,0) AS automatic
- FROM jobs j LEFT JOIN query_plans p ON p.job_id=j.id
- UNION ALL
- SELECT w.id,'wake',CASE WHEN w.reason='manual' THEN 'manual' ELSE 'automatic' END,w.reason,w.phase,
+ FROM jobs j LEFT JOIN query_plans p ON p.job_id=j.id`
+
+const wakeHistoryRows = `SELECT w.id,'wake',CASE WHEN w.reason='manual' THEN 'manual' ELSE 'automatic' END,w.reason,w.phase,
  CASE WHEN w.phase IN ('checking','prepared','sending','verifying') THEN 'running'
  WHEN w.phase IN ('queued','completed','failed','unknown','skipped','cancelled') THEN w.phase ELSE 'unknown' END,
  w.account_id,w.created_at,w.updated_at,w.scheduled_at,'',
  CASE WHEN w.phase IN ('sending','verifying','unknown','completed')
  OR (w.phase='failed' AND EXISTS(SELECT 1 FROM wake_responses response WHERE response.job_id=w.id)) THEN w.model ELSE '' END,
  '' AS finished_at,CASE WHEN w.phase='skipped' THEN '' ELSE w.error_code END,
- CASE WHEN w.phase='skipped' AND w.hold_reason='' AND w.error_code='window_already_active' THEN w.error_code ELSE w.hold_reason END,0 FROM wake_jobs w
- ) `
+ CASE WHEN w.phase='skipped' AND w.hold_reason='' AND w.error_code='window_already_active' THEN w.error_code ELSE w.hold_reason END,0 FROM wake_jobs w`
+
+const taskHistorySQL = "WITH tasks AS (" + queryHistoryRows + " UNION ALL " + wakeHistoryRows + ") "
+
+func taskHistorySource(accountID string) (string, []any) {
+	if accountID == "" {
+		return taskHistorySQL, nil
+	}
+	// Select the account's own jobs before evaluating task phases and errors.
+	query := queryHistoryRows + " WHERE j.id IN (SELECT id FROM jobs WHERE target=? UNION ALL SELECT job_id FROM job_items WHERE account_id=?)"
+	wake := wakeHistoryRows + " WHERE w.account_id=?"
+	return "WITH tasks AS (" + query + " UNION ALL " + wake + ") ", []any{accountID, accountID, accountID}
+}
 
 func historyChoice(value string, choices ...string) bool {
 	if value == "" || value == "all" {
@@ -221,10 +232,10 @@ func normalizeHistoryFilter(filter TaskHistoryFilter, at time.Time) (TaskHistory
 		filter.Limit = 10
 	}
 	if filter.Page < 1 || filter.Limit < 1 || filter.Limit > 100 || int64(filter.Page)-1 > math.MaxInt64/int64(filter.Limit) ||
-		len(filter.Search) > 256 || !utf8.ValidString(filter.Search) || strings.ContainsFunc(filter.Search, unicode.IsControl) ||
+		(filter.AccountID != "" && !ValidID(filter.AccountID)) || len(filter.Search) > 256 || !utf8.ValidString(filter.Search) || strings.ContainsFunc(filter.Search, unicode.IsControl) ||
 		!historyChoice(filter.Type, "query", "wake") || !historyChoice(filter.Source, "manual", "automatic") ||
 		!historyChoice(filter.Status, "running", "queued", "completed", "failed", "unknown", "skipped", "cancelled") ||
-		!historyChoice(filter.Trigger, "manual_single", "manual_batch", "periodic", "five_hour_expiry", "weekly_expiry", "initial_sync", "wake_preflight", "wake_verification", "manual", "five_hour_reset", "weekly_reset", "daily") {
+		!historyChoice(filter.Trigger, "manual_single", "manual_batch", "standby_query", "periodic", "five_hour_expiry", "weekly_expiry", "initial_sync", "wake_preflight", "wake_verification", "manual", "five_hour_reset", "weekly_reset", "daily") {
 		return filter, ErrInvalidTaskHistoryFilter
 	}
 	for _, value := range []*string{&filter.From, &filter.To} {
@@ -336,14 +347,16 @@ func (st *Store) TaskHistory(ctx context.Context, filter TaskHistoryFilter) (Tas
 		}
 	}
 	where, args := historyWhere(filter, searchValues)
-	statArgs := append([]any{filter.TodayFrom, filter.TodayTo}, args...)
-	err = tx.QueryRowContext(ctx, taskHistorySQL+`SELECT count(*),
+	source, sourceArgs := taskHistorySource(filter.AccountID)
+	statArgs := append(sourceArgs, filter.TodayFrom, filter.TodayTo)
+	statArgs = append(statArgs, args...)
+	err = tx.QueryRowContext(ctx, source+`SELECT count(*),
  COALESCE(sum(status='running'),0),COALESCE(sum(status='queued'),0),COALESCE(sum(status='completed'),0),
  COALESCE(sum(status='failed'),0),COALESCE(sum(status='unknown'),0),COALESCE(sum(status='skipped'),0),COALESCE(sum(status='cancelled'),0),
- COALESCE(sum(created_at>=?1 AND created_at<?2),0),
- COALESCE(sum(created_at>=?1 AND created_at<?2 AND source='automatic'),0),
- COALESCE(sum(created_at>=?1 AND created_at<?2 AND source='manual'),0)
- FROM tasks WHERE `+where, statArgs...).Scan(&page.StatusCounts.All, &page.StatusCounts.Running, &page.StatusCounts.Queued,
+ COALESCE(sum(created_at>=today_from AND created_at<today_to),0),
+ COALESCE(sum(created_at>=today_from AND created_at<today_to AND source='automatic'),0),
+ COALESCE(sum(created_at>=today_from AND created_at<today_to AND source='manual'),0)
+ FROM tasks CROSS JOIN (SELECT ? AS today_from,? AS today_to) WHERE `+where, statArgs...).Scan(&page.StatusCounts.All, &page.StatusCounts.Running, &page.StatusCounts.Queued,
 		&page.StatusCounts.Completed, &page.StatusCounts.Failed, &page.StatusCounts.Unknown, &page.StatusCounts.Skipped, &page.StatusCounts.Cancelled,
 		&page.Summary.Today, &page.Summary.TodayAutomatic, &page.Summary.TodayManual)
 	if err != nil {
@@ -364,8 +377,8 @@ func (st *Store) TaskHistory(ctx context.Context, filter TaskHistoryFilter) (Tas
 		args = append(args, filter.Status)
 	}
 	args = append(args, page.Limit, int64(page.Page-1)*int64(page.Limit))
-	rows, err := tx.QueryContext(ctx, taskHistorySQL+`SELECT job_id,type,source,trigger,phase,status,account_id,created_at,updated_at,
- scheduled_at,started_at,finished_at,model,error_code,hold_reason,automatic FROM tasks WHERE `+where+` ORDER BY created_at DESC,type,job_id DESC LIMIT ? OFFSET ?`, args...)
+	rows, err := tx.QueryContext(ctx, source+`SELECT job_id,type,source,trigger,phase,status,account_id,created_at,updated_at,
+ scheduled_at,started_at,finished_at,model,error_code,hold_reason,automatic FROM tasks WHERE `+where+` ORDER BY created_at DESC,type,job_id DESC LIMIT ? OFFSET ?`, append(sourceArgs, args...)...)
 	if err != nil {
 		return page, err
 	}

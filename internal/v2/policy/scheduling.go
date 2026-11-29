@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -17,16 +18,32 @@ type ProjectPreference struct {
 	Accounts    []string `json:"accounts"`
 	Directories []string `json:"directories,omitempty"`
 }
+
+// ThresholdPercent accepts an explicit JSON integer, including zero to disable.
+// Omitted fields retain the configured defaults during decoding.
+type ThresholdPercent int
+
+func (p *ThresholdPercent) UnmarshalJSON(raw []byte) error {
+	value, err := strconv.Atoi(string(raw))
+	if err != nil || value < 0 || value > 100 {
+		return ErrScheduling
+	}
+	*p = ThresholdPercent(value)
+	return nil
+}
+
 type SchedulingConfig struct {
-	Enabled            bool                `json:"enabled"`
-	PreferReset        bool                `json:"prefer_reset"`
-	QuotaMaxAgeSeconds int                 `json:"quota_max_age_seconds"`
-	SessionTTLSeconds  int                 `json:"session_ttl_seconds"`
-	SubagentAffinity   bool                `json:"subagent_affinity"`
-	RebindOn           string              `json:"rebind_on"`
-	MaxInflight        int                 `json:"max_inflight"`
-	Projects           []ProjectPreference `json:"projects"`
-	Cards              ResetConfig         `json:"cards"`
+	Enabled             bool                `json:"enabled"`
+	PreferReset         bool                `json:"prefer_reset"`
+	StandbyQueryPercent ThresholdPercent    `json:"standby_query_percent"`
+	EarlySwitchPercent  ThresholdPercent    `json:"early_switch_percent"`
+	QuotaMaxAgeSeconds  int                 `json:"quota_max_age_seconds"`
+	SessionTTLSeconds   int                 `json:"session_ttl_seconds"`
+	SubagentAffinity    bool                `json:"subagent_affinity"`
+	RebindOn            string              `json:"rebind_on"`
+	MaxInflight         int                 `json:"max_inflight"`
+	Projects            []ProjectPreference `json:"projects"`
+	Cards               ResetConfig         `json:"cards"`
 }
 type ResetConfig struct {
 	Enabled            bool `json:"enabled"`
@@ -38,7 +55,7 @@ type ResetConfig struct {
 }
 
 func DefaultScheduling() SchedulingConfig {
-	return SchedulingConfig{PreferReset: true, QuotaMaxAgeSeconds: 300, SessionTTLSeconds: 1800, SubagentAffinity: true, RebindOn: "quota", MaxInflight: 2, Projects: []ProjectPreference{}, Cards: ResetConfig{PollSeconds: 900, ExpirySeconds: 86400, ForceBeforeSeconds: 1800, MinUsedPercent: 80}}
+	return SchedulingConfig{PreferReset: true, StandbyQueryPercent: 10, EarlySwitchPercent: 5, QuotaMaxAgeSeconds: 300, SessionTTLSeconds: 1800, SubagentAffinity: true, RebindOn: "quota", MaxInflight: 2, Projects: []ProjectPreference{}, Cards: ResetConfig{PollSeconds: 900, ExpirySeconds: 86400, ForceBeforeSeconds: 1800, MinUsedPercent: 80}}
 }
 func RoutingLabel(s string) bool {
 	return len(s) > 0 && len(s) <= 256 && strings.IndexFunc(s, func(r rune) bool { return unicode.IsControl(r) || r == '"' || r == '\\' }) < 0
@@ -74,6 +91,9 @@ func ProjectDirectoryKey(directory string) (string, bool) {
 	return "", false
 }
 func (c SchedulingConfig) Validate() error {
+	if c.EarlySwitchPercent < 0 || c.StandbyQueryPercent < c.EarlySwitchPercent || c.StandbyQueryPercent > 100 {
+		return ErrScheduling
+	}
 	if c.RebindOn != "quota" && c.RebindOn != "any" {
 		return ErrScheduling
 	}

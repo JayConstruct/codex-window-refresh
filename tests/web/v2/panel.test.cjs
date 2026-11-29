@@ -346,7 +346,7 @@ function panel(respond, options = {}) {
     localStorage: {getItem: name => { if (options.storageReadBlocked) throw new Error('storage unavailable'); return storage[name] ?? null; }, setItem: (name, value) => { if (options.storageBlocked) throw new Error('storage unavailable'); storage[name] = value; }},
     fetch: async (url, settings) => {
       calls.push({url, ...settings});
-      const response = url.endsWith('/task-history?status=running&limit=6') ? [200, historyPage([], view('a', 1))]
+      const response = url.endsWith('/task-history?status=running&limit=6') && !options.mockOverviewTasks ? [200, historyPage([], view('a', 1))]
         : url.endsWith('/scheduling') && !options.mockScheduling ? [200, {...view('a', 1), revision: 0, config: schedulingFixture()}]
         : await respond(url, settings, calls);
       return {ok: response[0] < 400, status: response[0], json: async () => response[1]};
@@ -392,7 +392,7 @@ async function openHistory(ui) {
 test('history markup exposes only supported triggers and keeps safety outside the scrollable audit body', () => {
   const html = fs.readFileSync(path.resolve(__dirname, '../../../internal/v2/daemon/web/index.html'), 'utf8');
   const triggers = [...html.match(/<select id="history-trigger">([\s\S]*?)<\/select>/)[1].matchAll(/value="([^"]+)"/g)].map(match => match[1]);
-  assert.deepEqual(triggers, ['manual_single', 'manual_batch', 'periodic', 'five_hour_expiry', 'weekly_expiry', 'initial_sync', 'wake_preflight', 'wake_verification', 'manual', 'five_hour_reset', 'weekly_reset', 'daily']);
+  assert.deepEqual(triggers, ['manual_single', 'manual_batch', 'periodic', 'standby_query', 'five_hour_expiry', 'weekly_expiry', 'initial_sync', 'wake_preflight', 'wake_verification', 'manual', 'five_hour_reset', 'weekly_reset', 'daily']);
   const detail = html.match(/<aside\b[^>]*\bid="history-detail"[\s\S]*?<\/aside>/)[0];
   assert.match(detail, /id="history-detail-title"[^>]*tabindex="-1"/);
   assert.match(detail, /<p[^>]*id="history-detail-safety"[^>]*>/);
@@ -2749,11 +2749,43 @@ test('wake reads are capability gated, defaults stay off and opening or refreshi
   assert.equal(legacy.get('auto-wake').disabled, true); assert.equal(legacy.get('wake-manual-fields').disabled, true);
   const ui = panel(url => wakeResponse(url)); await ui.get('connect').onclick();
   assert.equal(ui.calls.filter(call => call.url.endsWith('/wake-settings')).length, 1);
-  assert.equal(ui.calls.some(call => call.url.includes('/wake-jobs')), false);
+  assert.equal(ui.calls.filter(call => call.url.endsWith('/wake-jobs?limit=20')).length, 1);
   assert.equal(ui.get('auto-wake').checked, false); assert.equal(ui.get('auto-wake').disabled, false);
   ui.nav.find(node => node.dataset.page === 'wake').listeners.get('click')(); await flush(); await ui.get('wake-history-refresh').onclick();
   assert.equal(ui.get('wake-enabled').checked, false); assert.equal(ui.get('wake-manual-submit').disabled, true);
   assert.equal(ui.calls.some(call => call.method === 'POST'), false);
+});
+test('idle overview polls only overview and tasks, then retries changed resources on return', async () => {
+  let settingsRevision = 0, historyRevision = 0, schedulingRevision = 0, failHistory = false;
+  const ui = panel(url => {
+    if (url.endsWith('/overview')) return [200, {...wakeOverview(), accounts_revision: 20, wake_settings_revision: settingsRevision, wake_history_revision: historyRevision, scheduling_revision: schedulingRevision}];
+    if (url.includes('/accounts?')) return [200, accountPage(20)];
+    if (url.endsWith('/scheduling')) return [200, {...view('a', 20), revision: schedulingRevision, config: schedulingFixture()}];
+    if (url.endsWith('/wake-settings')) return [200, wakeSettings(settingsRevision)];
+    if (url.includes('/wake-jobs?limit=')) return failHistory ? [503, {error: 'storage_unavailable'}] : [200, {...view('a', 20), wake_history_revision: historyRevision, jobs: []}];
+    return wakeResponse(url);
+  }, {mockScheduling: true});
+  const counts = () => ['/wake-settings', '/wake-jobs?limit=20', '/scheduling'].map(path => ui.calls.filter(call => call.url.endsWith(path)).length);
+  await ui.get('connect').onclick();
+  const initialReads = ui.calls.length;
+  for (let i = 0; i < 12; i++) await ui.tick(5000);
+  assert.equal(ui.calls.length - initialReads, 24);
+  assert.deepEqual(counts(), [1, 1, 1]);
+  ui.nav.find(node => node.dataset.page === 'diagnostics').listeners.get('click')();
+  settingsRevision++; historyRevision++; schedulingRevision++;
+  await ui.tick(5000);
+  assert.deepEqual(counts(), [1, 1, 1]);
+  failHistory = true;
+  ui.nav.find(node => node.dataset.page === 'overview').listeners.get('click')(); await flush();
+  assert.deepEqual(counts(), [2, 2, 2]);
+  failHistory = false;
+  await ui.tick(5000);
+  assert.deepEqual(counts(), [2, 3, 2]);
+  await ui.tick(5000);
+  assert.deepEqual(counts(), [2, 3, 2]);
+  await ui.get('refresh').onclick();
+  assert.deepEqual(counts(), [3, 4, 3]);
+  assert.equal(mutations(ui).length, 0);
 });
 test('unchanged wake polling preserves consent but changed rules and explicit reload clear it', async () => {
   let settings = wakeSettings();
@@ -3491,9 +3523,10 @@ test('optional account or job poll failures do not starve history reads or misla
     });
     await openHistory(ui);
     if (failure === 'jobs') await ui.get('query').onclick();
-    const reads = ui.calls.filter(call => call.url.includes('/task-history?')).length, writes = mutations(ui).length;
+    const historyReads = () => ui.calls.filter(call => call.url.includes('/task-history?') && !call.url.endsWith('/task-history?status=running&limit=6')).length;
+    const reads = historyReads(), writes = mutations(ui).length;
     revision++; failing = true; await ui.tick(failure === 'jobs' ? 1500 : 5000);
-    assert.equal(ui.calls.filter(call => call.url.includes('/task-history?')).length, reads + 1, failure + ' failure blocked the history read');
+    assert.equal(historyReads(), reads + 1, failure + ' failure blocked the history read');
     assert.match(ui.get('history-list').textContent, /history-2/);
     assert.notEqual(ui.get('auto-status').dataset.state, 'offline'); assert.match(ui.get('connection').textContent, /已连接/);
     assert.doesNotMatch(ui.get('connection').textContent, /连接中断|连接失败/);
@@ -3631,7 +3664,7 @@ test('returning from the back-forward cache cannot reuse a saved CPA key after e
 
 test('scheduling settings preserve drafts on polls, detect conflicts and save only their own revision', async () => {
   let revision = 0;
-  let config = {enabled: false, prefer_reset: true, quota_max_age_seconds: 300, session_ttl_seconds: 1800, max_inflight: 2, projects: [],
+  let config = {enabled: false, prefer_reset: true, standby_query_percent: 10, early_switch_percent: 5, quota_max_age_seconds: 300, session_ttl_seconds: 1800, max_inflight: 2, projects: [],
     cards: {enabled: false, auto_consume: false, poll_seconds: 900, expiry_seconds: 86400, force_before_seconds: 1800, min_used_percent: 80}};
   const ui = panel((url, options) => {
     if (url.endsWith('/scheduling')) {
@@ -3665,7 +3698,7 @@ test('scheduling settings preserve drafts on polls, detect conflicts and save on
 });
 
 function schedulingFixture(overrides = {}) {
-  return {enabled: false, prefer_reset: true, quota_max_age_seconds: 300, session_ttl_seconds: 1800, max_inflight: 2,
+  return {enabled: false, prefer_reset: true, standby_query_percent: 10, early_switch_percent: 5, quota_max_age_seconds: 300, session_ttl_seconds: 1800, max_inflight: 2,
     subagent_affinity: true, rebind_on: 'quota', projects: [],
     cards: {enabled: false, auto_consume: false, poll_seconds: 900, expiry_seconds: 86400, force_before_seconds: 1800, min_used_percent: 80}, ...overrides};
 }
@@ -3689,6 +3722,22 @@ function editScheduling(ui, id, value) {
   ui.get(id).value = value; ui.get('scheduling-form').listeners.get('input')({target: ui.get('scheduling-form')});
 }
 const submitScheduling = ui => ui.get('scheduling-form').onsubmit({preventDefault() {}});
+
+test('standby thresholds validate, save independently and accept zero to disable', async () => {
+  const ui = schedulingPanel(); await openScheduling(ui);
+  assert.equal(ui.get('routing-standby').value, '10');
+  assert.equal(ui.get('routing-switch').value, '5');
+  editScheduling(ui, 'routing-standby', '4'); await submitScheduling(ui);
+  assert.equal(mutations(ui).length, 0);
+  assert.equal(ui.document.activeElement, ui.get('routing-standby'));
+  editScheduling(ui, 'routing-standby', '15');
+  editScheduling(ui, 'routing-switch', '7'); await submitScheduling(ui);
+  assert.equal(JSON.parse(mutations(ui)[0].body).config.early_switch_percent, 7);
+  editScheduling(ui, 'routing-switch', '0'); await submitScheduling(ui);
+  const saved = JSON.parse(mutations(ui)[1].body).config;
+  assert.equal(saved.early_switch_percent, 0);
+  assert.equal(saved.standby_query_percent, 15);
+});
 
 test('scheduling cross-field validation preserves the draft and allows correction without a reload', async () => {
   const ui = schedulingPanel(); await openScheduling(ui);
@@ -4053,6 +4102,74 @@ function recordedCallbacks() {
     return {show() {}, refresh() {}, disconnect() {}, setContext() {}};
   }}};
 }
+
+test('compact account reads keep batch membership and page through full job progress', async () => {
+  const {callbacks, records} = recordedCallbacks();
+  const target = 'team+account@01', counts = {total: 24, completed: 23, failed: 1, waiting: 0, querying: 0};
+  const batch = historyRecord({job_id: 'batch', account_id: '', trigger: 'manual_batch', source: 'manual', status: 'failed'});
+  const ui = panel(url => {
+    const path = new URL(url, origin);
+    if (path.pathname.endsWith('/overview')) {
+      const data = overview(30); data.capabilities.compact_panel_reads = true; return [200, data];
+    }
+    if (path.pathname.endsWith('/accounts') && path.searchParams.get('account_id') === target) return [200, accountPage(30, [{id: target, status: 'available'}])];
+    if (path.pathname.endsWith('/task-history') && path.searchParams.get('account_id') === target) return [200, historyPage([batch])];
+    if (path.pathname.endsWith('/jobs') && path.searchParams.get('job_id') === 'batch') {
+      const page = Number(path.searchParams.get('page'));
+      if (path.searchParams.get('status') === 'failed') return [200, {...view('a', 30), job_id: 'batch', phase: 'failed', items: [{account_id: 'member-0', phase: 'failed'}], item_status: 'failed', item_page: 1, counts}];
+      const items = Array.from({length: page === 1 ? 20 : 4}, (_, i) => {
+        const n = (page - 1) * 20 + i;
+        return {account_id: 'member-' + n, phase: n ? 'completed' : 'failed'};
+      });
+      return [200, {...view('a', 30), job_id: 'batch', phase: 'failed', trigger: 'manual_batch', items, item_page: page, counts}];
+    }
+    return basic(url);
+  }, {records});
+  await ui.get('connect').onclick(); callbacks.onViewAccount(target); await flush();
+  const row = descendants(ui.get('account-detail')).find(node => node.tagName === 'button' && node.textContent.includes('额度查询 ·'));
+  assert.ok(row, 'a batch without a single account target must appear in the account history');
+  row.onclick(); await flush();
+  const body = ui.get('history-detail-body');
+  assert.match(body.textContent, /成功 23 \/ 失败 1 \/ 共 24/);
+  const next = descendants(body).find(node => node.tagName === 'button' && node.textContent === '下一页');
+  assert.equal(next.disabled, false); await next.onclick(); await flush();
+  assert.match(body.textContent, /第 2 \/ 2 页/); assert.match(body.textContent, /member-23/);
+  assert.doesNotMatch(body.textContent, /member-0\b/);
+  assert.match(body.textContent, /逐账号结果 · 24 个账号/);
+  assert.equal(descendants(body).find(node => node.tagName === 'button' && node.textContent === '下一页').disabled, true);
+  await ui.get('history-verify').onclick(); await flush();
+  assert.match(body.textContent, /第 2 \/ 2 页/);
+  assert.deepEqual(ui.calls.filter(call => call.url.includes('/jobs?job_id=batch')).map(call => new URL(call.url, origin).searchParams.get('page')), ['1','2','2']);
+  await descendants(body).find(node => node.tagName === 'button' && node.textContent === '只看失败账号').onclick(); await flush();
+  assert.match(body.textContent, /member-0/); assert.doesNotMatch(body.textContent, /member-23/);
+  await ui.get('history-verify').onclick(); await flush();
+  assert.match(body.textContent, /查看全部账号/);
+  assert.match(body.textContent, /成功 23 \/ 失败 1 \/ 共 24/);
+  assert.equal(mutations(ui).length, 0);
+});
+
+test('compact polling reuses overview progress and batches only missing tracked jobs', async () => {
+  let submitted = 0;
+  const summary = id => ({id, phase: 'running', target: '', completed: 1, failed: 0, total: 2, querying: 1, waiting: 0});
+  const ui = panel((url, options) => {
+    if (url.endsWith('/overview')) {
+      const data = overview(30); data.capabilities.compact_panel_reads = true;
+      if (submitted) data.dashboard.recent_jobs = [summary('job1')];
+      return [200, data];
+    }
+    if (url.endsWith('/jobs') && options.method === 'POST') return [202, {...view(), job_id: 'job' + ++submitted}];
+    if (url.includes('/jobs?kind=summaries')) {
+      const ids = new URL(url, origin).searchParams.get('job_id').split(',');
+      return [200, {...view('a', 30), jobs: ids.map(summary)}];
+    }
+    return basic(url);
+  });
+  await ui.get('connect').onclick();
+  for (let i = 0; i < 3; i++) await ui.get('query').onclick();
+  const calls = ui.calls.filter(call => call.url.includes('/jobs?'));
+  assert.deepEqual(calls.map(call => new URL(call.url, origin).searchParams.get('job_id')), ['job2', 'job2,job3']);
+  assert.ok(calls.every(call => call.url.includes('kind=summaries')));
+});
 
 test('API Key account tab lists unobserved keys, searches across pages and edits shared names', async () => {
   const keys = Array.from({length: 21}, (_, index) => 'sk-private-client-' + String(index).padStart(4, '0'));
@@ -4607,4 +4724,239 @@ test('a completed quota query refreshes the displayed observation time without e
     assert.equal(ui.calls.some(call => /\/(wake-jobs|prompt-generations)(?:\?|$)/.test(call.url)), false);
     assert.equal(ui.get('metric-capacity').textContent, '1 / 1');
   }
+});
+
+function wakeSyncBackend(automatic = false) {
+  const state = {revision: 40, job: null, account: observedQuotaAccount('codex-01', Date.now() - 600000, 100, 80)};
+  state.account.quota.five_hour.State = 'inactive';
+  state.account.quota.five_hour.ResetAfterSeconds = 18000;
+  state.create = () => {
+    state.job = {job_id: 'sync-wake', account_id: state.account.id, reason: automatic ? 'five_hour_reset' : 'manual', phase: 'verifying', created_at: new Date().toISOString(), updated_at: new Date().toISOString()};
+  };
+  state.complete = () => {
+    state.revision++;
+    state.account = observedQuotaAccount('codex-01', Date.now() - 1000, 99, 79);
+    state.job = {...state.job, phase: 'completed', updated_at: state.account.observed_at, response: {completed: true, response_text: 'Wake completed'}};
+  };
+  if (automatic) state.create();
+  state.respond = (url, request) => {
+    if (url.endsWith('/overview')) return [200, {...quotaOverview(state.revision, state.job?.phase === 'completed' ? 1 : 0, 1), capabilities: wakeOverview().capabilities}];
+    if (url.includes('/accounts?')) return [200, accountPage(state.revision, [state.account])];
+    if (url.includes('/wake-jobs?job_id=')) return [200, {...view('a', state.revision), ...state.job}];
+    if (url.includes('/wake-jobs?limit=')) return [200, {...view('a', state.revision), jobs: state.job ? [state.job] : []}];
+    if (url.endsWith('/wake-jobs') && request.method === 'POST') { state.create(); return [202, {...view('a', state.revision), ...state.job}]; }
+    if (url.includes('/task-history?')) {
+      const status = state.job?.phase === 'completed' ? 'completed' : 'running';
+      const record = state.job && historyRecord({...state.job, type: 'wake', trigger: state.job.reason, source: automatic ? 'automatic' : 'manual', status});
+      const visible = record && (!url.includes('status=running') || status === 'running') ? [record] : [];
+      return [200, historyPage(visible, {...view('a', state.revision),
+        status_counts: {all: record ? 1 : 0, running: record && status === 'running' ? 1 : 0, queued: 0, completed: record && status === 'completed' ? 1 : 0, failed: 0, cancelled: 0, skipped: 0, unknown: 0}})];
+    }
+    if (url.endsWith('/model-settings')) return [200, modelSettings(1, modelConfig({default_model: 'saved-model'}))];
+    if (url.endsWith('/reset-cards')) return [200, {instance_id: 'a', accounts: [], attempts: []}];
+    return wakeResponse(url);
+  };
+  return state;
+}
+
+function assertWakeQuotaUpdated(ui) {
+  const row = ui.get('accounts').children[0];
+  assert.deepEqual(quotaPercentages(row), ['99%', '79%']);
+  assert.equal(row.children[5].textContent, '刚刚');
+  assert.doesNotMatch(row.children[2].textContent, /窗口未启动/);
+  assert.match(row.children[2].textContent, /后重置/);
+  assert.match(ui.get('capacity-pool').textContent, /已确认活动窗口 1/);
+  assert.match(ui.get('wake-history').textContent, /已完成/);
+  assert.equal(accountWake(ui).getAttribute('aria-busy'), 'false');
+}
+
+test('a completed manual wake acknowledgement immediately refreshes quota, capacity, task counts and account details', async () => {
+  const backend = wakeSyncBackend();
+  const ui = panel((url, request) => {
+    if (url.endsWith('/wake-jobs') && request.method === 'POST') {
+      backend.create(); backend.complete();
+      return [202, {...view('a', backend.revision), ...backend.job}];
+    }
+    return backend.respond(url, request);
+  }, {presentation: CWRPresentation, mockOverviewTasks: true});
+  await ui.get('connect').onclick();
+  await openQuotaDetail(ui);
+  const row = ui.get('accounts').children[0];
+  await accountWake(ui).onclick(); await flush();
+  assertWakeQuotaUpdated(ui);
+  assert.equal(ui.get('accounts').children[0], row);
+  assert.match(ui.get('account-detail').textContent, /99%.*79%.*窗口唤醒 · 已完成/);
+  assert.equal(ui.get('metric-running').textContent, '0');
+  assert.equal(mutations(ui).length, 1);
+  const reads = ui.calls.filter(call => call.url.endsWith('/overview')).length;
+  await ui.tick(5000); await flush();
+  assert.equal(ui.calls.filter(call => call.url.endsWith('/overview')).length, reads + 1);
+  assert.equal(mutations(ui).length, 1);
+});
+
+test('automatic wake completion during a poll catches up every view without leaving the overview or waiting for another timer', async () => {
+  const backend = wakeSyncBackend(true);
+  let finishOnList = false;
+  const ui = panel((url, request) => {
+    if (finishOnList && url.includes('/wake-jobs?limit=')) { finishOnList = false; backend.complete(); }
+    return backend.respond(url, request);
+  }, {presentation: CWRPresentation, mockOverviewTasks: true});
+  await ui.get('connect').onclick();
+  assert.equal(ui.get('metric-running').textContent, '1');
+  assert.equal(accountWake(ui).getAttribute('aria-busy'), 'true');
+  assert.match(ui.get('accounts').children[0].children[2].textContent, /窗口未启动/);
+  finishOnList = true;
+  const before = ui.calls.filter(call => call.url.endsWith('/overview')).length;
+  await ui.tick(1500); await flush();
+  assertWakeQuotaUpdated(ui);
+  assert.equal(ui.calls.filter(call => call.url.endsWith('/overview')).length, before + 2);
+  assert.equal(ui.get('metric-running').textContent, '0');
+  assert.match(ui.get('tasks').textContent, /暂无执行中的任务/);
+  assert.equal(ui.get('page-title').textContent, '账号池概览');
+  assert.equal(mutations(ui).length, 0);
+  await ui.tick(5000);
+});
+
+test('reading a completed wake from task details synchronizes the manual controls and rejects an older list in flight', async () => {
+  const backend = wakeSyncBackend();
+  let release, holdList = false, finishOnDetail = false;
+  const ui = panel((url, request) => {
+    if (holdList && url.includes('/wake-jobs?limit=')) {
+      holdList = false;
+      const snapshot = JSON.parse(JSON.stringify(backend.respond(url, request)));
+      return new Promise(resolve => { release = () => resolve(snapshot); });
+    }
+    if (finishOnDetail && url.includes('/wake-jobs?job_id=')) { finishOnDetail = false; backend.complete(); }
+    return backend.respond(url, request);
+  }, {presentation: CWRPresentation, mockOverviewTasks: true});
+  await ui.get('connect').onclick(); await accountWake(ui).onclick();
+  openTasks(ui); await flush();
+  holdList = true;
+  const poll = ui.tick(1500); await flush();
+  finishOnDetail = true;
+  historyButtons(ui)[0].onclick(); await flush();
+  assert.match(ui.get('history-detail-body').textContent, /已完成/);
+  assert.equal(ui.get('wake-manual-status').textContent, '已完成');
+  assert.equal(accountWake(ui).getAttribute('aria-busy'), 'false');
+  release(); await poll; await flush();
+  assertWakeQuotaUpdated(ui);
+  assert.equal(ui.get('wake-manual-status').textContent, '已完成');
+  assert.match(ui.get('history-list').textContent, /已完成/);
+  assert.doesNotMatch(ui.get('wake-history').textContent, /核实执行结果/);
+  assert.equal(mutations(ui).length, 1);
+  await ui.tick(5000);
+});
+
+test('an account detail opened outside the current page keeps following wake quota updates without moving the list', async () => {
+  const backend = wakeSyncBackend(true), {callbacks, records} = recordedCallbacks();
+  const ui = panel((url, request) => {
+    if (url.includes('/accounts?') && !url.includes('search=')) return [200, accountPage(backend.revision, [{id: 'other-account', status: 'available'}])];
+    return backend.respond(url, request);
+  }, {records, presentation: CWRPresentation, mockOverviewTasks: true});
+  await ui.get('connect').onclick();
+  callbacks.onViewAccount('codex-01'); await flush();
+  assert.equal(ui.get('account-detail').hidden, false);
+  assert.match(ui.get('account-detail').textContent, /窗口未启动/);
+  backend.complete();
+  await ui.tick(1500); await flush();
+  assert.match(ui.get('account-detail').textContent, /99%.*79%.*窗口唤醒 · 已完成/);
+  assert.doesNotMatch(ui.get('account-detail').textContent, /窗口未启动/);
+  assert.match(ui.get('accounts').textContent, /other-account/);
+  assert.doesNotMatch(ui.get('accounts').textContent, /codex-01/);
+  assert.equal(mutations(ui).length, 0);
+});
+
+test('switching back to accounts reads completed automatic wake state immediately', async () => {
+  const backend = wakeSyncBackend(true);
+  const ui = panel(backend.respond, {presentation: CWRPresentation, mockOverviewTasks: true});
+  await ui.get('connect').onclick();
+  ui.nav.find(node => node.dataset.page === 'wake').listeners.get('click')(); await flush();
+  backend.complete();
+  ui.nav.find(node => node.dataset.page === 'accounts').listeners.get('click')(); await flush();
+  assertWakeQuotaUpdated(ui);
+  assert.equal(ui.get('metric-running').textContent, '0');
+  assert.equal(mutations(ui).length, 0);
+});
+
+test('automatic wakes outside the recent twenty still keep every page polling quickly until completion', async () => {
+  const backend = wakeSyncBackend(true);
+  const ui = panel((url, request) => url.includes('/wake-jobs?limit=') ? [200, {...view('a', backend.revision), jobs: []}] : backend.respond(url, request), {presentation: CWRPresentation, mockOverviewTasks: true});
+  await ui.get('connect').onclick();
+  ui.nav.find(node => node.dataset.page === 'diagnostics').listeners.get('click')();
+  await ui.tick(1500);
+  backend.complete();
+  await ui.tick(1500); await flush();
+  assert.deepEqual(quotaPercentages(ui.get('accounts').children[0]), ['99%', '79%']);
+  assert.equal(ui.get('metric-running').textContent, '0');
+  await ui.tick(5000);
+  assert.equal(ui.get('page-title').textContent, '设置与诊断');
+  assert.equal(mutations(ui).length, 0);
+});
+
+test('a navigation refresh preserves a validation error raised while its reads were in flight', async () => {
+  let hold = false, release;
+  const ui = panel(url => {
+    if (hold && url.endsWith('/overview')) {
+      hold = false;
+      return new Promise(resolve => { release = () => resolve([200, overview()]); });
+    }
+    return basic(url);
+  });
+  await ui.get('connect').onclick();
+  ui.nav.find(node => node.dataset.page === 'query').listeners.get('click')();
+  hold = true;
+  ui.nav.find(node => node.dataset.page === 'overview').listeners.get('click')(); await flush();
+  ui.nav.find(node => node.dataset.page === 'query').listeners.get('click')();
+  ui.get('account').value = ''; ui.get('query-single').onclick();
+  assert.equal(ui.get('error').hidden, false);
+  release(); await flush();
+  assert.equal(ui.get('error').hidden, false);
+  assert.match(ui.get('error').textContent, /账号 ID/);
+  await ui.get('refresh').onclick();
+  assert.equal(ui.get('error').hidden, true);
+  assert.equal(mutations(ui).length, 0);
+});
+
+test('an explicit refresh queued behind navigation can clear an error after verifying the state', async () => {
+  let hold = false, release;
+  const ui = panel(url => {
+    if (hold && url.endsWith('/overview')) { hold = false; return new Promise(resolve => { release = () => resolve([200, overview()]); }); }
+    return basic(url);
+  });
+  await ui.get('connect').onclick();
+  ui.nav.find(node => node.dataset.page === 'query').listeners.get('click')();
+  hold = true;
+  ui.nav.find(node => node.dataset.page === 'overview').listeners.get('click')(); await flush();
+  ui.get('account').value = ''; ui.get('query-single').onclick();
+  assert.equal(ui.get('error').hidden, false);
+  await ui.get('refresh').onclick();
+  release(); await flush();
+  assert.equal(ui.get('error').hidden, true);
+  assert.equal(mutations(ui).length, 0);
+});
+
+test('a completed manual wake keeps its catch-up read when its write invalidates a pending overview', async () => {
+  const backend = wakeSyncBackend();
+  let hold = false, release;
+  const ui = panel((url, request) => {
+    if (hold && url.endsWith('/overview')) {
+      hold = false;
+      const snapshot = JSON.parse(JSON.stringify(backend.respond(url, request)));
+      return new Promise(resolve => { release = () => resolve(snapshot); });
+    }
+    if (url.endsWith('/wake-jobs') && request.method === 'POST') {
+      backend.create(); backend.complete();
+      return [202, {...view('a', backend.revision), ...backend.job}];
+    }
+    return backend.respond(url, request);
+  }, {presentation: CWRPresentation, mockOverviewTasks: true});
+  await ui.get('connect').onclick();
+  hold = true;
+  const poll = ui.tick(5000); await flush();
+  await accountWake(ui).onclick();
+  release(); await poll; await flush();
+  assertWakeQuotaUpdated(ui);
+  assert.equal(ui.get('metric-running').textContent, '0');
+  assert.equal(mutations(ui).length, 1);
+  await ui.tick(5000);
 });
