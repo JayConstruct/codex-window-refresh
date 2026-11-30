@@ -316,8 +316,10 @@ function panel(respond, options = {}) {
   }
   const recordNav = ['users', 'plugin', 'analysis', 'tasks'].map(name => { const node = new Element('button'); node.dataset.recordPage = name; return node; });
   root.append(...recordNav);
-  const nav = ['overview', 'accounts', 'keys', 'query', 'wake', 'cards', 'scheduling', 'models', 'history', 'diagnostics'].map(name => { const node = new Element('button'); node.dataset.page = name; return node; });
-  const panels = nav.map(node => { const panel = new Element(); panel.dataset.view = node.dataset.page; return panel; });
+  const pageNames = {overview: '总览', accounts: '上游账号', keys: 'API Key', query: '额度查询', wake: '窗口唤醒', cards: '重置卡', scheduling: '项目调度', models: '模型与提示词', history: '运行记录', diagnostics: '设置'};
+  const nav = Object.entries(pageNames).map(([name, label]) => { const node = new Element('button'); node.dataset.page = name; node.textContent = label; return node; });
+  const panels = [...Object.keys(pageNames), 'settings/display', 'settings/connection', 'settings/runtime', 'settings/directory']
+    .map(name => { const panel = new Element(); panel.dataset.view = name; return panel; });
   root.append(...nav, ...panels);
   const walk = node => [node, ...node.children.flatMap(walk)];
   const context = vm.createContext({
@@ -331,7 +333,7 @@ function panel(respond, options = {}) {
         return node;
       }, createTextNode: text => { const node = new Element('#text'); node.textContent = text; return node; },
       querySelectorAll: selector => {
-        if (selector === '[data-page]') return nav;
+        if (selector === '[data-page]' || selector === 'nav [data-page]') return nav;
         if (selector === '[data-view]') return panels;
         if (selector === '[data-record-page]') return recordNav;
         if (selector === '[data-action="batch"]') return [get('header-query')];
@@ -1134,6 +1136,7 @@ test('theme follows host storage, system changes and return to the page without 
   assert.equal(root.getAttribute('data-theme'), 'dark');
   ui.events.get('storage')({key: 'cli-proxy-theme'});
   assert.equal(root.getAttribute('data-theme'), 'light');
+  assert.equal(ui.get('preference-current-theme').textContent, '暖灰');
   options.systemDark = false; ui.mediaEvents.get('(prefers-color-scheme: dark)')();
   assert.equal(root.getAttribute('data-theme'), 'light', 'Explicit CPA preference takes priority over system theme');
   delete options.storage['cli-proxy-theme']; ui.events.get('storage')({key: null});
@@ -1147,15 +1150,28 @@ test('theme follows host storage, system changes and return to the page without 
   assert.deepEqual(options.storage, {'cli-proxy-theme': 'white'});
   assert.equal(ui.calls.length, 0);
 });
+test('direct settings addresses restore a single child page and keep offline navigation read only', () => {
+  for (const [child, title] of [['display', '显示偏好'], ['connection', 'CPA 连接'], ['runtime', '运行诊断'], ['directory', '功能设置与结果']]) {
+    const address = {...location, hash: '#/settings/' + child}, ui = panel(basic, {location: address});
+    assert.equal(ui.get('page-title').textContent, title);
+    assert.deepEqual(ui.panels.filter(node => !node.hidden).map(node => node.dataset.view), ['settings/' + child]);
+    assert.equal(ui.get('settings-breadcrumb').hidden, false);
+    address.hash = '#/settings'; ui.events.get('hashchange')();
+    assert.equal(ui.get('page-title').textContent, '设置');
+    assert.equal(ui.get('settings-breadcrumb').hidden, true);
+    assert.equal(ui.calls.length, 0);
+  }
+});
 test('horizontal navigation ignores the old collapsed preference and keeps accessible page names', () => {
   const storage = {'cwr-v2-sidebar:/v0/management/codex-window-refresh/v2': 'true'};
   const ui = panel(basic, {storage, storageBlocked: true});
   for (const item of ui.nav) {
-    assert.ok(item.attributes.get('aria-label')); assert.ok(item.attributes.get('title'));
+    assert.equal(item.getAttribute('title'), item.textContent);
+    assert.ok(item.getAttribute('aria-label') || item.textContent);
   }
   const query = ui.nav.find(node => node.dataset.page === 'query');
   query.listeners.get('click')();
-  assert.equal(ui.get('page-title').textContent, '自动化');
+  assert.equal(ui.get('page-title').textContent, '额度查询');
   assert.equal(query.getAttribute('aria-current'), 'page');
   assert.equal(ui.panels.find(node => node.dataset.view === 'query').hidden, false);
   assert.deepEqual(storage, {'cwr-v2-sidebar:/v0/management/codex-window-refresh/v2': 'true'});
@@ -1516,10 +1532,13 @@ test('disconnect clears timers and disables stale per-account actions', async ()
   const rowButton = accountQuery(ui);
   assert.equal(rowButton.disabled, true); const reads = ui.calls.length; await rowButton.onclick(); assert.equal(ui.calls.length, reads);
 });
-test('navigation moves the same table without losing current account data', async () => {
+test('opening the accounts page keeps its current rows and exposes the account actions', async () => {
   const ui = panel(basic); await ui.get('connect').onclick();
+  const row = ui.get('accounts').children[0];
   const accountNav = ui.nav.find(node => node.dataset.page === 'accounts'); accountNav.listeners.get('click')();
-  assert.equal(ui.get('account-card').parentNode, ui.get('accounts-page-slot'));
+  assert.equal(ui.get('accounts').children[0], row);
+  assert.equal(ui.get('header-query').hidden, false);
+  assert.equal(ui.get('overview-accounts').hidden, true);
   assert.equal(ui.get('page-title').textContent, '账号管理');
   assert.equal(ui.panels.find(node => node.dataset.view === 'overview').hidden, true);
   assert.equal(ui.panels.find(node => node.dataset.view === 'accounts').hidden, false);
@@ -3723,6 +3742,50 @@ function editScheduling(ui, id, value) {
 }
 const submitScheduling = ui => ui.get('scheduling-form').onsubmit({preventDefault() {}});
 
+test('shared save preview follows both pages, reverts and the one acknowledged transaction', async () => {
+  const ui = schedulingPanel(); await openScheduling(ui);
+  const preview = ui.get('scheduling-changes'), scope = ui.get('scheduling-scope'), diff = ui.get('scheduling-diff');
+  assert.equal(preview.hidden, true);
+  editScheduling(ui, 'routing-cap', '7');
+  assert.equal(scope.textContent, '本次将保存：项目调度');
+  preview.open = true;
+  ui.nav.find(node => node.dataset.page === 'cards').listeners.get('click')(); await flush();
+  editScheduling(ui, 'cards-force', '900');
+  assert.equal(preview.open, true);
+  assert.equal(scope.textContent, '本次将保存：项目调度、重置卡');
+  assert.match(diff.textContent, /单账号并发上限2 → 7/);
+  assert.match(diff.textContent, /最晚尝试提前（秒）1800 → 900/);
+  editScheduling(ui, 'routing-cap', '02');
+  assert.equal(scope.textContent, '本次将保存：重置卡');
+  editScheduling(ui, 'routing-projects', 'repo = codex-01');
+  assert.match(diff.textContent, /repo新增项目/);
+  assert.match(diff.textContent, /无 → codex-01/);
+  assert.equal(mutations(ui).length, 0);
+  await submitScheduling(ui);
+  assert.equal(mutations(ui).length, 1);
+  const {config} = JSON.parse(mutations(ui)[0].body);
+  assert.deepEqual(config.projects, [{project: 'repo', accounts: ['codex-01']}]);
+  assert.equal(config.cards.force_before_seconds, 900);
+  assert.equal(preview.hidden, true);
+  assert.equal(preview.open, false);
+});
+
+test('reverting all shared settings accepts the next backend revision without a conflict', async () => {
+  let revision = 0, config = schedulingFixture();
+  const ui = schedulingPanel((url, request) => {
+    if (url.endsWith('/scheduling') && !request.method) return [200, {instance_id: 'a', revision, config}];
+  });
+  await openScheduling(ui);
+  editScheduling(ui, 'cards-force', '900');
+  editScheduling(ui, 'cards-force', '1800');
+  assert.equal(ui.get('scheduling-changes').hidden, true);
+  revision++; config = schedulingFixture({max_inflight: 8});
+  await ui.get('refresh').onclick(); await flush();
+  assert.equal(ui.get('routing-cap').value, '8');
+  assert.equal(ui.get('scheduling-verify').hidden, true);
+  assert.equal(mutations(ui).length, 0);
+});
+
 test('standby thresholds validate, save independently and accept zero to disable', async () => {
   const ui = schedulingPanel(); await openScheduling(ui);
   assert.equal(ui.get('routing-standby').value, '10');
@@ -4889,7 +4952,7 @@ test('automatic wakes outside the recent twenty still keep every page polling qu
   assert.deepEqual(quotaPercentages(ui.get('accounts').children[0]), ['99%', '79%']);
   assert.equal(ui.get('metric-running').textContent, '0');
   await ui.tick(5000);
-  assert.equal(ui.get('page-title').textContent, '设置与诊断');
+  assert.equal(ui.get('page-title').textContent, '设置');
   assert.equal(mutations(ui).length, 0);
 });
 

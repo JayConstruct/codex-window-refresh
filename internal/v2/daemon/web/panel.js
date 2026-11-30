@@ -7,13 +7,17 @@
     overview: ['账号池概览', '额度、任务与需要处理的事项'],
     accounts: ['账号管理', '查看额度、管理账号状态与执行操作'],
     keys: ['API Key 管理', '集中查看客户端 Key，修改显示名称'],
-    query: ['自动化', '规则保存后，由后台持续执行'],
-    wake: ['自动化', '规则保存后，由后台持续执行'],
-    cards: ['自动化', '规则保存后，由后台持续执行'],
+    query: ['额度查询', '安排定期查询与窗口到期补查，跟踪查询任务'],
+    wake: ['窗口唤醒', '配置唤醒条件与执行时段，查看计划和核实结果'],
+    cards: ['重置卡', '配置卡片详情补全与自动使用，查看卡片和兑换记录'],
     scheduling: ['项目调度', '为项目匹配首选账号，保持会话连续'],
-    models: ['自动化', '规则保存后，由后台持续执行'],
+    models: ['模型与提示词', '设置唤醒模型与提示词，生成短句候选并预览'],
     history: ['运行记录', '用户请求、分流依据与上游执行'],
-    diagnostics: ['设置与诊断', '连接、显示偏好与后台运行状态']
+    diagnostics: ['设置', '管理面板偏好、连接和后台状态'],
+    'settings/display': ['显示偏好', '账号显示偏好保存在当前浏览器'],
+    'settings/connection': ['CPA 连接', '查看管理连接和账号同步状态'],
+    'settings/runtime': ['运行诊断', '查看后台参数、宿主能力与最近事件'],
+    'settings/directory': ['功能设置与结果', '选择功能，进入设置或查看执行记录']
   };
   const codes = {
     unauthorized: '管理认证失败，请重新连接', forbidden: '管理访问被拒绝',
@@ -100,7 +104,11 @@
       const saved = storedValue(context, 'cli-proxy-theme');
       const preference = saved?.state?.theme ?? saved;
       const theme = ['light', 'white', 'dark'].includes(preference) ? preference : media?.matches ? 'dark' : 'white';
-      context.document.documentElement.setAttribute('data-theme', theme);
+      const root = context.document.documentElement;
+      if (root.getAttribute('data-theme') !== theme) root.setAttribute('data-theme', theme);
+      const label = context.document.getElementById('preference-current-theme');
+      const themeName = {light: '暖灰', white: '纯白', dark: '深色'}[theme];
+      if (label && label.textContent !== themeName) label.textContent = themeName;
     };
     apply();
     media?.addEventListener?.('change', apply);
@@ -672,6 +680,7 @@
   if (typeof document === 'undefined') return;
 
   const context = globalThis, $ = id => document.getElementById(id);
+  const pageLinks = document.querySelectorAll('[data-page]');
   const applyHostTheme = followHostTheme(context);
   const toasts = createToastCenter(document, context);
   for (const id of ['error', 'notice', 'rules-message', 'wake-overview-message', 'settings-message', 'wake-settings-message', 'wake-manual-message', 'wake-history-message', 'model-message', 'generation-message']) $(id).hidden = true;
@@ -710,7 +719,7 @@
   let routingObserved = [], routingObservedPage = 1;
   let routingAccounts = null, routingAccountsLoading = false, routingAccountsBlocking = false, routingAccountsSequence = 0, routingAccountsCursor = '', routingAccountsPrevious = [], routingAccountsError = '', routingAccountTimer;
   const routingKnownAccounts = new Map(), routingInvalidFields = new Set();
-  let resetData = null, resetRendered = '', resetRead = 0, resetTab = 'cards', resetPage = 1;
+  let resetData = null, resetRendered = '', resetRead = 0, resetTab = 'cards', resetPage = 1, resetAccountID = '';
   let historyData = null, historyLoading = false, historyPolling = false, historyError = '', historyTimer, historySequence = 0, historyDetailSequence = 0;
   let historySelected = null, historyJob = null, historyDetailLoading = false, historyDetailPolling = false, historyDetailError = '';
   let historyDetailOpener = null, historyCopySequence = 0;
@@ -785,7 +794,7 @@
       const view = element('button', 'button button-outline button-small caller-key-requests', '查看请求'); view.type = 'button';
       view.disabled = !connected || callerKeysLoading || typeof recordsPanel?.showCaller !== 'function';
       view.setAttribute('aria-label', '查看请求：' + (identity.name || identity.maskedKey));
-      view.onclick = () => { if (connected && callerKeys[id] && recordsPanel?.showCaller) { recordsPage = 'users'; navigate('history', true, id); } };
+      view.onclick = () => { if (connected && callerKeys[id] && recordsPanel?.showCaller) { recordsPage = 'users'; navigate('history', true, {caller: id}); } };
       const actions = element('div', 'caller-key-actions'); actions.append(view, edit);
       row.append(info, actions); return row;
     });
@@ -1950,6 +1959,10 @@
     setText('connection', text);
     setText('header-connection', connected ? 'CPA 已连接' : connecting ? '正在连接 CPA' : 'CPA 未连接');
     if ($('header-connection')) setData($('header-connection'), 'connected', connected);
+    for (const id of ['settings-home-connection', 'settings-connection-state']) {
+      setText(id, connected ? '已连接' : connecting ? '正在连接' : '未连接');
+      setData($(id), 'connected', connected);
+    }
   }
   function controls() {
     for (const button of document.querySelectorAll('[data-reset-query-account]')) {
@@ -1992,7 +2005,7 @@
     }
     errorLimits.clear();
     generation++; connected = false; connecting = false; key = '';
-    renderCallerKeys();
+    renderPreferences();
     clearTimeout(pollTimer); clearTimeout(connectRetryTimer); clearTimeout(filterTimer); clearTimeout(historyTimer);
     historySequence++; historyDetailSequence++;
     historyData = null; historySelected = null; historyJob = null; historyLoading = false; historyPolling = false; historyDetailLoading = false; historyDetailPolling = false; historyError = ''; historyDetailError = '';
@@ -2231,7 +2244,14 @@
     if (displayedState.description) quota.append(element('p', 'field-help quota-status-explanation', displayedState.description));
     const cards = resetData?.accounts?.find(item => item.account_id === account.id || item.id === account.id), cardSection = element('section', 'detail-section');
     cardSection.append(element('h3', '', '重置卡'), element('p', '', cards ? '可用 ' + (cards.available_count ?? cards.summary?.available_count ?? cards.credits?.availableCount ?? '未知') + ' 张' : '尚无已观测卡片详情'));
-    const cardLink = element('button', 'text-button', '查看详情 →'); cardLink.type = 'button'; cardLink.onclick = () => navigate('cards'); cardSection.append(cardLink); rows.push(cardSection);
+    const cardLink = element('button', 'text-button', '查看账号卡片 →'); cardLink.type = 'button'; cardLink.id = 'account-view-cards';
+    cardLink.onclick = () => {
+      resetTab = 'cards'; resetPage = 1; resetAccountID = account.id;
+      $('reset-attention').checked = false;
+      navigate('cards'); renderResetCards();
+      focusSection('reset-records-title');
+    };
+    cardSection.append(cardLink); rows.push(cardSection);
     const projects = presentation?.matchingProjects(account.id, schedulingSaved?.config) || [], projectSection = element('section', 'detail-section');
     projectSection.append(element('h3', '', '首选项目')); const chips = element('div', 'detail-projects');
     for (const project of projects) chips.append(element('span', 'count-badge', project));
@@ -2612,7 +2632,7 @@
     if (data) {
       setText('inventory', ready ? (data.inventory.status_refresh_interval_seconds ? '开关操作后立即通知同步，每 ' + data.inventory.status_refresh_interval_seconds + ' 秒检查 CPA 状态变化，每 ' + (data.inventory.refresh_interval_seconds || 30) + ' 秒完整核实身份；' : '账号状态每 ' + (data.inventory.refresh_interval_seconds || 30) + ' 秒同步 CPA；') + '页面关闭后继续。额度查询按已保存规则执行。' : 'CPA 账号同步尚未就绪；后台会自动重试，保留已保存结果。');
       const automatic = data.capabilities?.automatic_quota_query === true, randomized = data.capabilities?.randomized_quota_query === true;
-      setText('feature-note', (automatic ? '查询开关即改即存。' : '自动查询尚未接入。') + (automaticWakeSupported() ? '自动唤醒开关直接保存；开启前须确认模型额度消耗。详细规则在唤醒页独立保存。' : '当前后台尚未提供自动模型唤醒。'));
+      setText('feature-note', automatic ? '快捷开关立即保存相应的到期查询规则。' : '自动查询尚未接入。');
       setText('account-query-note', randomized ? '单账号立即查询 · 批量按账号随机延迟，后台持久排队' : '单账号立即查询 · 批量查询由后台执行');
       setText('batch-query-note', randomized ? '每个账号由后台分别设置随机延迟，关闭页面后继续执行。' : '执行方式以当前后台能力及任务反馈为准。');
       setText('diagnostic-query-note', (automatic ? '自动额度查询已接入。' : '自动额度查询尚未接入。') + (randomized ? '批量及自动查询按账号随机延迟。' : '') + (wakeExecutionSupported() ? '模型唤醒独立确认并按后台安全规则执行。' : '模型唤醒尚未接入。'));
@@ -2624,10 +2644,22 @@
     navigate('history', false);
     selectHistory({...record, id: record.type + ':' + record.job_id, instance_id: views.instance, view_revision: overviewTaskData?.view_revision ?? 0});
   }
-  function openTaskFilter(status = '', account = '') {
-    recordsPage = 'tasks'; historyFilters.status = status; historyFilters.page = 1;
-    historyFilters.search = account; $('history-search').value = account;
+  function openTaskFilter(type = '', status = '') {
+    recordsPage = 'tasks';
+    Object.assign(historyFilters, {type, status, search: '', source: '', trigger: '', date: 'all', page: 1});
+    $('history-kind').value = type; $('history-search').value = ''; $('history-source').value = '';
+    $('history-trigger').value = ''; $('history-date').value = 'all';
+    resetHistory();
     navigate('history');
+  }
+  function openAccountFilter(status) {
+    clearTimeout(filterTimer); filterSequence++;
+    $('accounts-search').value = ''; $('accounts-filter').value = status;
+    cursor = ''; nextCursor = ''; previousCursors = []; pageStart = 0; filteredTotal = null;
+    accountsData = []; accountsViewRevision = -1; selectedAccountID = ''; selectedAccounts.clear();
+    navigate('accounts');
+    renderAccounts();
+    if (connected) void accounts(true).catch(report);
   }
   async function loadOverviewTasks() {
     if (!connected || overviewTaskLoading) return;
@@ -2683,17 +2715,17 @@
         row.append(copy, badge(phaseNames[task.phase] || '待核实', task.phase === 'failed' ? 'attention' : 'available'), element('small', 'muted', age(task.updated_at))); row.onclick = () => openJob(task.id || task.job_id); return row;
       }) : [element('p', 'empty-state', '暂无相关额度查询记录')]);
     }
-    if (value.running !== null) setText('tasks-count', value.running);
+    setText('tasks-count', overviewTaskData?.status_counts.running ?? '—');
     const attention = [];
     const addAttention = (key, title, description, action, callback) => {
       const row = element('div', 'overview-attention-row'); row.dataset.renderKey = key;
       const text = element('div'); text.append(element('strong', '', title), element('small', 'muted', description));
       const button = element('button', 'text-button', action + ' →'); button.type = 'button'; button.onclick = callback; row.append(icon(key === 'accounts' ? 'clock' : 'info'), text, button); attention.push(row);
     };
-    if (value.unknownTasks > 0) addAttention('unknown', value.unknownTasks + ' 个任务结果未知', '仅核实原任务，暂勿重复发送', '查看原任务', () => openTaskFilter('unknown'));
-    if (value.unknownAccounts > 0) addAttention('accounts', value.unknownAccounts + ' 个账号额度待核实', '重新查询后更新已核实状态', '查看账号', () => { $('accounts-filter').value = 'quota_unknown'; navigate('accounts'); changeFilter(); });
-    if (overviewData?.last_error) addAttention('backend', message(overviewData.last_error), '查看当前后台运行信息', '查看诊断', () => navigate('diagnostics'));
-    if (overviewData?.inventory?.error_code) addAttention('inventory', 'CPA 账号同步尚未就绪', message(overviewData.inventory.error_code), '查看诊断', () => navigate('diagnostics'));
+    if (value.unknownTasks > 0) addAttention('unknown', value.unknownTasks + ' 个任务结果未知', '仅核实原任务，暂勿重复发送', '查看原任务', () => openTaskFilter('', 'unknown'));
+    if (value.unknownAccounts > 0) addAttention('accounts', value.unknownAccounts + ' 个账号额度待核实', '重新查询后更新已核实状态', '查看账号', () => openAccountFilter('quota_unknown'));
+    if (overviewData?.last_error) addAttention('backend', message(overviewData.last_error), '查看当前后台运行信息', '查看诊断', () => navigate('settings/runtime'));
+    if (overviewData?.inventory?.error_code) addAttention('inventory', 'CPA 账号同步尚未就绪', message(overviewData.inventory.error_code), '查看连接', () => navigate('settings/connection'));
     setText('overview-attention-count', attention.length);
     if ($('overview-attention')) updateChildren($('overview-attention'), attention.length ? attention : [element('p', 'empty-state', connected ? value.attention === null ? '正在核实待办状态' : '暂无需要处理的事项' : '连接后显示需要处理的事项')]);
     renderAccountTabs();
@@ -2725,7 +2757,14 @@
     }
     if ($('wake-model-summary')) {
       const rows = [], config = savedModelSettings?.config;
-      for (const [label, value] of [['默认模型', config?.default_model || '尚未配置'], ['提示词方式', config?.prompt_mode === 'random' ? '随机短句池' : '固定提示词']]) { const row = element('div', 'summary-row'); row.append(element('span', 'muted', label), element('strong', '', value)); rows.push(row); }
+      for (const [label, value] of [['默认模型', config ? config.default_model || '尚未配置' : '待读取'], ['提示词方式', !config ? '待读取' : config.prompt_mode === 'random' ? '随机短句池' : '固定提示词']]) { const row = element('div', 'summary-row'); row.append(element('span', 'muted', label), element('strong', '', value)); rows.push(row); }
+      for (const [key, label] of [['five_hour', '五小时重置'], ['weekly', '周额度重置']]) {
+        const model = config?.[key + '_model'], prompt = config?.[key + '_prompt'];
+        if (!model && !prompt) continue;
+        const row = element('div', 'summary-row');
+        row.append(element('span', 'muted', label), element('strong', '', (model || '默认模型') + (prompt ? ' · 专用提示词' : '')));
+        rows.push(row);
+      }
       if (config?.default_prompt) rows.push(element('p', 'prompt-preview', config.default_prompt.slice(0, 160)));
       const link = element('button', 'text-button', '编辑模型与提示词 →'); link.type = 'button'; link.onclick = () => navigate('models'); rows.push(link); updateChildren($('wake-model-summary'), rows);
     }
@@ -2741,7 +2780,8 @@
       ['完整身份校验', inventory?.refresh_interval_seconds ? inventory.refresh_interval_seconds + ' 秒' : '—'],
       ['额度查询并发', data?.query_concurrency ? String(data.query_concurrency) : '—'],
       ['单账号查询超时', data?.query_timeout_seconds ? data.query_timeout_seconds + ' 秒' : '—'],
-      ['任务保留', data?.retention ? data.retention.history_seconds / 86400 + ' 天 · 最多 ' + data.retention.terminal_jobs + ' 项' : '—']
+      ['任务保留', data?.retention ? data.retention.history_seconds / 86400 + ' 天 · 最多 ' + data.retention.terminal_jobs + ' 项' : '—'],
+      ['页面刷新', '连接后每 5 秒，任务执行时加快']
     ];
     updateChildren($('diagnostics-content'), rows.map(([label, value]) => {
       const row = element('div', 'diagnostic-row'); row.dataset.renderKey = label; row.append(element('span', '', label), element('strong', '', value)); return row;
@@ -2754,18 +2794,13 @@
   }
   function renderPreferences() {
     renderCallerKeys();
-    const theme = document.documentElement.getAttribute('data-theme');
-    setText('preference-current-theme', '当前：' + ({light: '暖灰', white: '纯白', dark: '深色'}[theme] || '跟随系统'));
+    setText('settings-home-display', {original: '原始账号', masked: '打码显示', alias: '本地别称'}[displayPreference.mode]);
+    setText('settings-home-version', connected && overviewData?.version ? 'v' + overviewData.version.replace(/^v/, '') : '');
     for (const button of document.querySelectorAll('[data-display-mode]')) { button.classList.toggle('active', button.dataset.displayMode === displayPreference.mode); button.setAttribute('aria-pressed', String(button.dataset.displayMode === displayPreference.mode)); }
     if ($('host-theme-link')) $('host-theme-link').href = base.slice(0, -API.length) + '/management.html';
-    if ($('preferences-aliases')) {
-      const ids = [...new Set([...accountsData.map(account => account.id), ...Object.keys(displayPreference.aliases)])].slice(0, 2);
-      const rows = ids.map(id => { const row = element('div', 'summary-row'); row.dataset.renderKey = id; const button = element('button', 'button button-outline', displayPreference.aliases[id] || '设置别称'); button.type = 'button'; button.onclick = function () { openAliasDialog(id, this); }; row.append(element('span', 'muted', maskedAccount(id)), button); return row; });
-      updateChildren($('preferences-aliases'), rows.length ? rows : [element('p', 'field-help', '同步账号后可在此设置本地别称')]);
-    }
     if ($('settings-connection')) {
       const rows = [], prefix = base.slice(0, -API.length);
-      for (const [label, value] of [['管理地址', context.location.origin + prefix], ['认证方式', '复用 CPA 管理登录或本页输入'], ['连接状态', connected ? '已连接' : '未连接'], ['最近成功同步', overviewData?.inventory?.last_success_at ? historyDate(overviewData.inventory.last_success_at, true) : '—']]) { const row = element('div', 'summary-row'); row.append(element('span', 'muted', label), element('strong', '', value)); rows.push(row); }
+      for (const [label, value] of [['管理地址', context.location.origin + prefix], ['认证方式', '复用 CPA 管理登录或本页输入'], ['最近成功同步', overviewData?.inventory?.last_success_at ? historyDate(overviewData.inventory.last_success_at, true) : '—']]) { const row = element('div', 'summary-row'); row.append(element('span', 'muted', label), element('strong', '', value)); rows.push(row); }
       updateChildren($('settings-connection'), rows);
     }
   }
@@ -3039,9 +3074,24 @@
     finally { if (current === generation) { syncing = false; controls(); } }
   }
 
-  const schedulingNumbers = {standby_query_percent: 'routing-standby', early_switch_percent: 'routing-switch', quota_max_age_seconds: 'routing-age', session_ttl_seconds: 'routing-session', max_inflight: 'routing-cap'};
-  const cardNumbers = {expiry_seconds: 'cards-expiry', force_before_seconds: 'cards-force', min_used_percent: 'cards-used'};
+  const schedulingNumbers = [
+    ['standby_query_percent', 'routing-standby', '开始查询备用账号（剩余 %）', 0, 100],
+    ['early_switch_percent', 'routing-switch', '提前换号（剩余 %）', 0, 100],
+    ['max_inflight', 'routing-cap', '单账号并发上限', 1, 128],
+    ['quota_max_age_seconds', 'routing-age', '额度有效时间（秒）', 5, 3600],
+    ['session_ttl_seconds', 'routing-session', '会话空闲失效时间（秒）', 1, 86400]
+  ];
+  const cardNumbers = [
+    ['expiry_seconds', 'cards-expiry', '关注到期范围（秒）', 60, 2592000],
+    ['force_before_seconds', 'cards-force', '最晚尝试提前（秒）', 1, 2592000],
+    ['min_used_percent', 'cards-used', '兑换所需已用比例（%）', 1, 100]
+  ];
+  const schedulingInputIDs = [...schedulingNumbers, ...cardNumbers].map(([, id]) => id);
   function routingEditable() { return connected && schedulingSaved?.instance_id === views.instance && !schedulingBusy && !schedulingLoading; }
+  function selectedSavedProject() {
+    const id = routingProjects.find(row => row.key === routingSelectedProject)?.project.trim();
+    return schedulingSaved?.config.projects.some(project => project.project === id) ? id : '';
+  }
   function syncRoutingProjectText() {
     routingProjectText = routingProjects.map(row => row.project + ' = ' + row.accounts.join(', ')).join('\n');
     $('routing-projects').value = routingProjectText;
@@ -3063,6 +3113,9 @@
   }
   function renderRoutingProjects() {
     renderObservedProjects();
+    const savedProject = selectedSavedProject();
+    setText('routing-requests', savedProject ? '查看项目请求' : '查看全部用户请求');
+    setText('routing-analysis', savedProject ? '查看项目分流' : '查看全部分流分析');
     const editor = $('routing-project-editor'), rows = [];
     const search = $('routing-project-search')?.value.trim().toLowerCase() || '';
     for (const project of routingProjects.filter(project => !search || (project.name || '').toLowerCase().includes(search) || project.project.toLowerCase().includes(search))) {
@@ -3243,6 +3296,60 @@
     setTimeout(() => context.URL.revokeObjectURL(url), 1000);
     setText('routing-map-message', '已下载已保存的目录映射。请放到客户端 ~/.config/cwr/projects.json，再使用 cwr-codex 启动器。');
   };
+  function renderSchedulingChanges(saved) {
+    const routing = [], cards = [];
+    const display = value => typeof value === 'boolean' ? (value ? '开启' : '关闭') : String(value ?? '') || '未填写';
+    function compare(rows, label, before, after, format = display) {
+      if (!schedulingConfigEqual(before, after)) rows.push([label, format(before) + ' → ' + format(after)]);
+    }
+    function compareNumbers(rows, config, fields) {
+      for (const [key, id, label] of fields) {
+        const value = $(id).value.trim();
+        compare(rows, label, config[key], value === '' ? '' : Number(value));
+      }
+    }
+    if (saved && (schedulingDirty || saved.cards.auto_consume && !saved.cards.enabled)) {
+      compare(routing, '业务账号调度', saved.enabled, $('routing-enabled').checked);
+      compare(routing, '优先使用临近重置的账号', saved.prefer_reset, $('routing-reset').checked);
+      compare(routing, '子代理继承父会话账号', saved.subagent_affinity !== false, $('routing-subagent').checked);
+      compare(routing, '失败后的重绑定条件', saved.rebind_on || 'quota', $('routing-rebind').value,
+        value => value === 'any' ? '额度、认证或临时上游故障' : '额度耗尽或认证失效');
+      compareNumbers(routing, saved, schedulingNumbers);
+      compare(cards, '按需补全详情', saved.cards.enabled, $('cards-enabled').checked);
+      compare(cards, '到期前自动使用', saved.cards.auto_consume, $('cards-enabled').checked && $('cards-auto').checked);
+      compareNumbers(cards, saved.cards, cardNumbers);
+
+      const originals = new Map(saved.projects.map(project => [project.project, project]));
+      const accountList = ids => ids.map(displayAccount).join('、') || '无';
+      const directoryList = paths => paths.join('、') || '无';
+      for (const row of routingProjects) {
+        const id = row.project.trim(), original = originals.get(id), label = id || '未命名项目';
+        originals.delete(id);
+        if (!original) routing.push([label, '新增项目']);
+        compare(routing, label + ' · 名称', original?.name || '', (row.name || '').trim());
+        compare(routing, label + ' · 首选账号', original?.accounts || [], row.accounts, accountList);
+        compare(routing, label + ' · 客户端目录', original?.directories || [], row.directories, directoryList);
+      }
+      for (const id of originals.keys()) routing.push([id, '移除项目与首选账号匹配']);
+      if (!originals.size && saved.projects.length === routingProjects.length && saved.projects.some((p, i) => p.project !== routingProjects[i].project.trim())) {
+        routing.push(['项目顺序', routingProjects.map(row => row.project.trim()).join('、')]);
+      }
+    }
+    const groups = [['项目调度', routing], ['重置卡', cards]].filter(([, rows]) => rows.length);
+    const details = $('scheduling-changes');
+    if (details.hidden !== !groups.length) details.hidden = !groups.length;
+    if (details.hidden && details.open) details.open = false;
+    setText('scheduling-scope', groups.length ? '本次将保存：' + groups.map(([label]) => label).join('、') : '待保存变更');
+    updateChildren($('scheduling-diff'), groups.map(([label, changes]) => {
+      const section = element('section'); section.dataset.renderKey = label; section.append(element('h3', '', label));
+      for (const [field, change] of changes) {
+        const row = element('div', 'settings-diff-row');
+        row.append(element('strong', '', field), element('span', '', change)); section.append(row);
+      }
+      return section;
+    }));
+    return groups.length > 0;
+  }
   function renderScheduling() {
     const current = connected && schedulingSaved?.instance_id === views.instance;
     $('scheduling-fields').disabled = !current || schedulingBusy || schedulingLoading;
@@ -3258,14 +3365,17 @@
     setText('routing-status', saved ? saved.enabled ? '已保存：已开启' : '已保存：未开启' : '尚未读取');
     setText('cards-status', !saved ? '尚未读取' : saved.cards.enabled ? saved.cards.auto_consume ? '已保存：自动使用' : '已保存：按需补全' : '已保存：手动 / 已有观测');
     setText('cards-dependency', !$('cards-enabled').checked && $('cards-auto').checked ? '已保存的自动使用当前不会运行。先开启按需补全详情；保持补全关闭并保存会同时关闭自动使用。' : '先开启按需补全详情，才能自动使用；关闭补全会同时关闭自动使用。');
-    const text = !connected ? (schedulingDirty ? '已断开连接，草稿保留。重新连接后再保存。' : '连接后读取设置，关闭页面不停止后台。')
+    const editorVisible = activePage === 'scheduling' || activePage === 'cards';
+    const changed = editorVisible && renderSchedulingChanges(schedulingSaved?.config);
+    if (editorVisible && current && !changed && !schedulingBusy && !schedulingLoading && !schedulingConflict && !schedulingNeedsVerification) schedulingDirty = false;
+    const text = !connected ? (schedulingDirty ? '已断开连接，草稿保留。重新连接后再保存。' : '连接后读取项目调度与重置卡设置。')
       : schedulingBusy ? '正在保存全部设置…'
       : schedulingLoading ? '正在读取后台设置，草稿保留…'
       : schedulingConflict ? '后台配置已变化，草稿保留。可只读核实，或重新读取并丢弃草稿。'
       : schedulingNeedsVerification ? '保存结果未确认，草稿保留。请先只读核实，再决定是否保存。'
       : !current ? '正在等待当前后台的设置。'
-      : schedulingError || (schedulingDirty ? '草稿尚未保存，两组设置将一起应用。' :
-        (schedulingSaved.routing_error ? '调度快照尚未同步到 CPA，请检查接入层版本与连接。' : schedulingSaved.reset_error ? '最近一次重置卡操作未完成，请查看下方记录。' : schedulingNotice || '已读取后台设置。保存后应用，关闭页面不停止后台。'));
+      : schedulingError || (changed ? '草稿尚未保存。展开可核对变更，两页共用一次保存。' :
+        (schedulingSaved.routing_error ? '调度快照尚未同步到 CPA，请检查接入层版本与连接。' : schedulingSaved.reset_error ? '最近一次重置卡操作未完成，请查看重置卡的兑换记录。' : schedulingNotice || '项目调度与重置卡共用一次保存，当前没有待保存变更。'));
     setText('scheduling-message', text);
     renderRoutingProjects(); renderRoutingAccounts();
   }
@@ -3273,7 +3383,7 @@
     $('scheduling-validation').hidden = true;
     for (const id of routingInvalidFields) $(id)?.removeAttribute('aria-invalid');
     routingInvalidFields.clear();
-    for (const id of [...Object.values(schedulingNumbers), ...Object.values(cardNumbers), 'routing-projects']) $(id).removeAttribute('aria-invalid');
+    for (const id of [...schedulingInputIDs, 'routing-projects']) $(id).removeAttribute('aria-invalid');
   }
   function schedulingInvalid(id, text) {
     if (id.startsWith('cards-') && activePage !== 'cards') navigate('cards', false);
@@ -3297,16 +3407,10 @@
       if (!Number.isSafeInteger(n) || n < min || n > max) schedulingInvalid(id, title + '须为 ' + min + '–' + max + ' 的整数。');
       return n;
     };
-    c.standby_query_percent = number('routing-standby', '开始查询备用账号的剩余百分比', 0, 100);
-    c.early_switch_percent = number('routing-switch', '提前换号的剩余百分比', 0, 100);
+    for (const [key, ...spec] of schedulingNumbers) c[key] = number(...spec);
     if (c.early_switch_percent > c.standby_query_percent) schedulingInvalid('routing-standby', '备用查询阈值须大于或等于提前换号阈值。');
-    c.max_inflight = number('routing-cap', '单账号并发上限', 1, 128);
-    c.quota_max_age_seconds = number('routing-age', '额度有效时间（秒）', 5, 3600);
-    c.session_ttl_seconds = number('routing-session', '会话空闲失效时间（秒）', 1, 86400);
     c.cards.enabled = $('cards-enabled').checked; c.cards.auto_consume = c.cards.enabled && $('cards-auto').checked;
-    c.cards.expiry_seconds = number('cards-expiry', '关注到期卡的时间范围（秒）', 60, 2592000);
-    c.cards.force_before_seconds = number('cards-force', '最晚尝试兑换的提前量（秒）', 1, 2592000);
-    c.cards.min_used_percent = number('cards-used', '兑换所需已用比例（%）', 1, 100);
+    for (const [key, ...spec] of cardNumbers) c.cards[key] = number(...spec);
     if (c.cards.force_before_seconds > c.cards.expiry_seconds) schedulingInvalid('cards-force', '最晚尝试兑换的提前量不能大于关注到期卡的时间范围。');
     readRoutingProjectText();
     const projects = new Set(), directories = new Set(), validLabel = value => value && new TextEncoder().encode(value).length <= 256 && !/[\p{Cc}"\\]/u.test(value);
@@ -3337,9 +3441,9 @@
   function fillScheduling(c) {
     $('routing-enabled').checked = c.enabled; $('routing-reset').checked = c.prefer_reset;
     $('routing-subagent').checked = c.subagent_affinity !== false; $('routing-rebind').value = c.rebind_on || 'quota';
-    for (const [key, id] of Object.entries(schedulingNumbers)) $(id).value = c[key];
+    for (const [key, id] of schedulingNumbers) $(id).value = c[key];
     $('cards-enabled').checked = c.cards.enabled; $('cards-auto').checked = c.cards.auto_consume;
-    for (const [key, id] of Object.entries(cardNumbers)) $(id).value = c.cards[key];
+    for (const [key, id] of cardNumbers) $(id).value = c.cards[key];
     const previous = new Map(routingProjects.map(row => [row.project, row.key]));
     routingProjects = c.projects.map(p => ({key: previous.get(p.project) || ++routingProjectSerial, project: p.project, name: p.name || '', accounts: [...p.accounts], directories: [...(p.directories || [])]}));
     if (!routingProjects.some(row => row.key === routingSelectedProject)) routingSelectedProject = routingProjects[0]?.key ?? null;
@@ -3355,7 +3459,7 @@
   }
   function schedulingInputSignature() {
     return JSON.stringify([
-      ...[...Object.values(schedulingNumbers), ...Object.values(cardNumbers), 'routing-projects', 'routing-rebind'].map(id => $(id).value),
+      ...[...schedulingInputIDs, 'routing-projects', 'routing-rebind'].map(id => $(id).value),
       ...['routing-enabled', 'routing-reset', 'routing-subagent', 'cards-enabled', 'cards-auto'].map(id => $(id).checked),
       routingProjects.map(row => [row.project, row.name || '', row.accounts, row.directories])
     ]);
@@ -3405,6 +3509,7 @@
   function resetRecords() {
     const search = $('reset-search').value.trim().toLocaleLowerCase(), attention = $('reset-attention').checked;
     return (resetTab === 'cards' ? resetData?.accounts || [] : resetData?.attempts || []).filter(record => {
+      if (resetAccountID && record.account_id !== resetAccountID) return false;
       const match = [record.account_id, displayAccount(record.account_id || ''), record.credit_id, record.id, ...(record.credits?.credits || []).map(card => card.id)].some(value => typeof value === 'string' && value.toLocaleLowerCase().includes(search));
       const deadline = resetTab === 'cards' ? resetDeadline(record) : null;
       const needsAttention = record.error_code || (resetTab === 'cards' ? !record.credits || record.credits.availableCount > 0 && deadline === null || deadline !== null && deadline <= Date.now() / 1000 + 86400 : ['sending', 'unknown', 'verifying'].includes(record.phase));
@@ -3462,6 +3567,10 @@
     return node;
   }
   function renderResetCards() {
+    if (resetAccountID) {
+      const search = $('reset-search'), label = displayAccount(resetAccountID);
+      if (search.value !== label) search.value = label;
+    }
     const runtime = resetData?.runtime;
     if ($('reset-runtime-message')) {
       const needed = schedulingSaved?.config?.cards?.enabled === true;
@@ -3475,7 +3584,7 @@
     for (const tab of ['cards', 'attempts']) setAttribute($('reset-tab-' + tab), 'aria-pressed', tab === resetTab);
     setText('reset-page-summary', resetData ? '共 ' + records.length + (resetTab === 'cards' ? ' 个账号' : ' 条兑换记录') + ' · 第 ' + resetPage + ' / ' + pages + ' 页' : '连接后读取记录');
     renderScheduling();
-    const signature = JSON.stringify([resetData, resetTab, resetPage, $('reset-search').value, $('reset-attention').checked, displayPreference.mode, displayPreference.aliases, $('reset-attention').checked ? Math.floor(Date.now() / 60000) : 0]);
+    const signature = JSON.stringify([resetData, resetTab, resetPage, resetAccountID, $('reset-search').value, $('reset-attention').checked, displayPreference.mode, displayPreference.aliases, $('reset-attention').checked ? Math.floor(Date.now() / 60000) : 0]);
     if (signature === resetRendered) return; resetRendered = signature;
     const list = $(resetTab === 'cards' ? 'reset-cards-list' : 'reset-attempts-list');
     const rows = records.slice((resetPage - 1) * 10, resetPage * 10).map(resetTab === 'cards' ? resetCardRow : resetAttemptRow);
@@ -3518,33 +3627,50 @@
   $('scheduling-verify').onclick = () => loadScheduling(false, true).catch(report);
   $('reset-refresh').onclick = () => loadResetCards().catch(report);
   for (const tab of ['cards', 'attempts']) $('reset-tab-' + tab).onclick = () => { resetTab = tab; resetPage = 1; renderResetCards(); };
-  $('reset-search').oninput = () => { resetPage = 1; renderResetCards(); };
+  $('reset-search').oninput = () => { resetAccountID = ''; resetPage = 1; renderResetCards(); };
   $('reset-attention').onchange = () => { resetPage = 1; renderResetCards(); };
   $('reset-previous').onclick = () => { if (connected && resetPage > 1) { resetPage--; renderResetCards(); } };
   $('reset-next').onclick = () => { if (connected && resetPage * 10 < resetRecords().length) { resetPage++; renderResetCards(); } };
 
-  function navigate(name, loadSettings = true, callerID = '') {
+  function pageFromAddress() {
+    const hash = context.location.hash || '';
+    const path = hash.startsWith('#/') ? hash.slice(2) : '';
+    if (Object.hasOwn(pages, path)) return path;
+    return path === 'settings' || path.startsWith('settings/') ? 'diagnostics' : 'overview';
+  }
+  function navigate(name, loadSettings = true, recordFilter) {
     if (!Object.hasOwn(pages, name)) return;
-    const changedPage = activePage !== name;
+    const changedPage = activePage !== name, origin = document.activeElement;
+    const newAddress = name !== pageFromAddress();
+    if (newAddress) context.history?.pushState(null, '', '#/' + (name === 'diagnostics' ? 'settings' : name));
     navigationEpoch++; activePage = name;
     const automation = ['query', 'wake', 'cards', 'models'].includes(name);
+    const settingsChild = name.startsWith('settings/');
+    const primary = settingsChild ? 'diagnostics' : automation ? 'query' : name === 'keys' ? 'accounts' : name;
     document.body.dataset.page = name;
     for (const view of document.querySelectorAll('[data-view]')) view.hidden = view.dataset.view !== name;
-    for (const button of document.querySelectorAll('[data-page]')) {
-      const selected = button.dataset.primaryPage ? button.dataset.primaryPage === (automation ? 'query' : name === 'keys' ? 'accounts' : name) : button.dataset.page === name; button.classList.toggle('active', selected);
+    for (const button of document.querySelectorAll('nav [data-page]')) {
+      const selected = button.dataset.primaryPage ? button.dataset.primaryPage === primary : button.dataset.page === name; button.classList.toggle('active', selected);
       if (selected) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
     }
+    const nav = $('primary-navigation');
+    if (nav.scrollWidth > nav.clientWidth) {
+      const item = nav.querySelector('[aria-current="page"]').getBoundingClientRect(), bounds = nav.getBoundingClientRect();
+      if (item.right > bounds.right) nav.scrollLeft += Math.ceil(item.right - bounds.right);
+      else if (item.left < bounds.left) nav.scrollLeft -= Math.ceil(bounds.left - item.left);
+    }
+    $('settings-breadcrumb').hidden = !settingsChild;
+    if (settingsChild) setText('settings-current-page', pages[name][0]);
     if ($('automation-navigation')) $('automation-navigation').hidden = !automation;
     if ($('accounts-navigation')) $('accounts-navigation').hidden = !['accounts', 'keys'].includes(name);
     if ($('records-navigation')) $('records-navigation').hidden = name !== 'history';
     if ($('scheduling-form')) $('scheduling-form').hidden = !['scheduling', 'cards'].includes(name);
     if ($('scheduling-actions')) $('scheduling-actions').hidden = !['scheduling', 'cards'].includes(name);
-    if ($('header-query')) $('header-query').hidden = !['overview', 'accounts'].includes(name);
+    $('overview-accounts').hidden = name !== 'overview';
+    if ($('header-query')) $('header-query').hidden = name !== 'accounts';
     if ($('sync')) $('sync').hidden = !['overview', 'accounts'].includes(name);
     setText('refresh-label', name === 'history' ? '刷新记录' : '重新读取状态');
     $('refresh').setAttribute('aria-label', name === 'history' ? '刷新记录' : '重新读取状态');
-    const slot = name === 'accounts' ? $('accounts-page-slot') : $('overview-account-slot');
-    if (slot && $('account-card')) slot.append($('account-card'));
     setText('page-title', pages[name][0]); setText('page-description', pages[name][1]); setText('breadcrumb', pages[name][0]);
     document.title = 'Codex 调度台 · ' + pages[name][0];
     if (name !== 'history') recordsPanel?.show('tasks');
@@ -3554,18 +3680,24 @@
     if (name === 'query' && loadSettings && connected && settingsSupported() && (!savedSettings || savedSettings.instance_id !== views.instance)) void reloadSettings();
     if (name === 'models' && loadSettings && connected) { ensureGenerationAccounts(); void reloadModelSettings(); void pollGeneration(); }
     if (name === 'wake' && loadSettings && connected) { void reloadWakeSettings(); void loadWakeJobs(); if (!savedModelSettings) void reloadModelSettings(); }
-    if (name === 'history') showRecordsPage(recordsPage, loadSettings, callerID);
+    if (name === 'history') showRecordsPage(recordsPage, loadSettings, recordFilter);
     if (name === 'keys' && connected) void refreshCallerNames(true);
     if (changedPage && connected && ['overview', 'accounts'].includes(name)) void refresh();
     renderAccountDetail(); renderRuleSummaries();
+    if (changedPage && (settingsChild || name === 'diagnostics')) {
+      $('page-title').focus({preventScroll: true});
+      if (newAddress) context.scrollTo?.(0, 0);
+    } else if (changedPage && origin?.closest?.('[hidden]')) $('page-title').focus();
   }
-  function showRecordsPage(page, load = true, callerID = '') {
+  function showRecordsPage(page, load = true, filter) {
     if (!['users', 'plugin', 'analysis', 'tasks'].includes(page)) return;
     recordsPage = page;
     for (const button of document.querySelectorAll('[data-record-page]')) { const selected = button.dataset.recordPage === page; button.classList.toggle('active', selected); button.setAttribute('aria-selected', String(selected)); }
     if ($('task-history-root')) $('task-history-root').hidden = page !== 'tasks';
     recordsPanel?.setContext({connected, instanceId: views.instance || '', displayAccount});
-    if (callerID) recordsPanel?.showCaller(callerID); else recordsPanel?.show(page);
+    if (filter?.caller) recordsPanel?.showCaller(filter.caller);
+    else if (filter) recordsPanel?.showFiltered(page, filter);
+    else recordsPanel?.show(page);
     if (page !== 'tasks') void refreshCallerNames(true);
     if (page === 'tasks') { renderHistory(); if (load && connected) void loadHistory(); }
   }
@@ -3605,9 +3737,40 @@
   $('caller-keys-search').oninput = () => { callerKeysPage = 1; renderCallerKeys(); };
   $('caller-keys-previous').onclick = () => { if (connected && !callerKeysLoading && callerKeysPage > 1) { callerKeysPage--; renderCallerKeys(); } };
   $('caller-keys-next').onclick = () => { if (connected && !callerKeysLoading) { callerKeysPage++; renderCallerKeys(); } };
-  for (const button of document.querySelectorAll('[data-page]')) {
-    if (!Object.hasOwn(pages, button.dataset.page)) continue;
-    button.setAttribute('title', pages[button.dataset.page][0]); button.setAttribute('aria-label', pages[button.dataset.page][0]);
+  for (const button of pageLinks) {
+    const label = button.getAttribute('aria-label') || button.textContent.trim() || pages[button.dataset.page][0];
+    button.setAttribute('title', label);
+    button.addEventListener('click', event => {
+      if (button.tagName === 'A') {
+        if (event.button > 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+      }
+      if (button.dataset.accountTarget) openAccountFilter(button.dataset.accountTarget);
+      else if (button.dataset.recordTarget === 'tasks') openTaskFilter(button.dataset.taskType, button.dataset.taskStatus);
+      else {
+        if (button.dataset.recordTarget) recordsPage = button.dataset.recordTarget;
+        navigate(button.dataset.page, true, button.dataset.recordTarget ? {} : undefined);
+        if (button.dataset.cardTab) {
+          resetTab = button.dataset.cardTab; resetPage = 1; resetAccountID = '';
+          $('reset-search').value = ''; $('reset-attention').checked = false;
+          renderResetCards(); focusSection('reset-records-title');
+        }
+        if (button.dataset.focusTarget) focusSection(button.dataset.focusTarget);
+      }
+    });
+  }
+  function focusSection(id) {
+    const target = $(id), details = target.closest?.('details');
+    if (details) details.open = true;
+    target.focus({preventScroll: true});
+    target.scrollIntoView({block: 'start'});
+  }
+  $('overview-show-attention').onclick = () => focusSection('overview-attention-title');
+  for (const [id, page] of [['routing-requests', 'users'], ['routing-analysis', 'analysis']]) {
+    $(id).onclick = () => {
+      recordsPage = page;
+      navigate('history', true, {project: selectedSavedProject()});
+    };
   }
   $('connect').onclick = () => connect($('key').value);
   $('key').addEventListener('keydown', event => { if (event.key === 'Enter') void connect($('key').value); });
@@ -3776,7 +3939,6 @@
     const previous = cursor; cursor = previousCursors.pop(); pageStart = Math.max(0, pageStart - PAGE_SIZE);
     try { await accounts(); } catch (error) { previousCursors.push(cursor); cursor = previous; pageStart += PAGE_SIZE; report(error); }
   };
-  for (const button of document.querySelectorAll('[data-page]')) button.addEventListener('click', () => { if (button.dataset.recordTarget === 'tasks') recordsPage = 'tasks'; navigate(button.dataset.page); });
   for (const button of document.querySelectorAll('[data-action="batch"]')) button.addEventListener('click', () => button.id === 'header-query' ? querySelectedAccounts() : submitQuery());
   function resumeUpdates() {
     if (!connected || document.hidden) return;
@@ -3800,7 +3962,8 @@
   context.addEventListener?.('pageshow', event => {
     if (event.persisted) resumeUpdates();
   });
-  navigate('overview'); controls(); renderAccounts(); renderTasks(); renderEvents(); renderDiagnostics();
+  context.addEventListener?.('hashchange', () => navigate(pageFromAddress()));
+  navigate(pageFromAddress()); controls(); renderAccounts(); renderTasks(); renderEvents(); renderDiagnostics();
   const saved = readLogin(context, base);
   $('auto-login').checked = saved.remember;
   if (saved.key) void connect(saved.key, saved.remember, false);

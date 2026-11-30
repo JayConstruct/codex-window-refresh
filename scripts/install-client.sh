@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CLIENT_VERSION=v0.2.0-rc.41
+CLIENT_VERSION=v0.2.0-rc.42
 CLIENT_SHA256=c8c788c85dc611e13b05216b8411ea18fffe1950a0f5d403895a9621b2e3b667
 version=$CLIENT_VERSION
 bin_dir=${HOME:-}/.local/bin

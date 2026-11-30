@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {trafficFixture} from './fixtures/v2-traffic.mjs';
 import {checkRecords} from './checks/v2-records.mjs';
+import {checkNavigation} from './checks/v2-navigation.mjs';
 import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -459,9 +460,8 @@ try {
       button.click(); return true;
     })()`), 'Button did not become enabled: ' + id);
   }
-  async function assertOverviewRules() {
-    assert.equal(await evaluate('document.querySelector("[data-view=overview]").hidden'), false, 'Home switch navigated away from the overview');
-    assert.equal(await evaluate('document.querySelector("[data-view=query]").hidden'), true, 'Home switch opened the settings editor');
+  async function assertQueryShortcutState() {
+    assert.equal(await evaluate('document.querySelector("[data-view=query]").hidden'), false, 'Query shortcut navigated away from its rules');
     assert.equal(await evaluate('document.getElementById("auto-wake").disabled && !document.getElementById("auto-wake").checked'), true, 'Automatic wake must remain unavailable');
     const feedback = await evaluate(`(() => {
       const node = ['rules-message', 'settings-message'].map(id => document.getElementById(id)).find(node => !node.hidden);
@@ -486,14 +486,14 @@ try {
     settingsReadGate = gate();
     await clickWhenEnabled('rules-reload');
     await waitFor(() => settingsReadGate.started, 'Rules reload did not GET settings');
-    await assertOverviewRules();
+    await assertQueryShortcutState();
     await assertRulesLocked();
     assert.equal(await evaluate('document.getElementById("rules-reload").disabled'), true, 'Verification button was not locked');
     await evaluate('document.getElementById("rules-reload").click()');
     assert.deepEqual(await editorDraft(), draft, 'Starting verification discarded editor drafts');
     settingsReadGate.release(); settingsReadGate = undefined;
     await waitFor(() => evaluate('!document.getElementById("five-hour-query").disabled && !document.getElementById("weekly-query").disabled && document.getElementById("rules-reload").hidden'), 'GET settings did not unlock home switches');
-    await assertOverviewRules();
+    await assertQueryShortcutState();
     assert.equal(posts.length, postCount, 'Verification dispatched a write');
     assert.equal(reads.filter(path => path.endsWith('/settings')).length, readCount + 1, 'Verification did not issue exactly one settings read');
     assert.deepEqual(await editorDraft(), draft, 'Verification discarded editor drafts');
@@ -507,6 +507,7 @@ try {
   }
   async function runQuotaStatusChecks() {
     const original = structuredClone(accounts), old = later(-600);
+    await evaluate('document.querySelector("nav [data-page=accounts]").click()');
     const readRows = () => evaluate(`Array.from(document.querySelectorAll('#accounts tr'),row=>({status:row.cells[4].textContent,updated:row.cells[5].textContent,quota:row.cells[2].textContent+row.cells[3].textContent}))`);
     const reload = async () => {
       revision++; accountsRevision++;
@@ -529,7 +530,7 @@ try {
     await cdp('Emulation.setDeviceMetricsOverride', {width:390,height:844,deviceScaleFactor:1,mobile:false});
     assert.equal(await evaluate(`document.documentElement.scrollWidth<=innerWidth`), true);
     await screenshot('quota-window-unconfirmed-mobile.png');
-    await evaluate(`document.querySelector('[aria-label="关闭账号详情"]').click();document.querySelector('[data-page="overview"]').click()`);
+    await evaluate(`document.querySelector('[aria-label="关闭账号详情"]').click()`);
     await cdp('Emulation.setDeviceMetricsOverride', {width:1586,height:992,deviceScaleFactor:1,mobile:false});
     const unstartedObserved = later(-120);
     Object.assign(accounts[0].quota.five_hour, {State:'unknown', ResetAfterSeconds:18000, ConfirmedAt:unstartedObserved, ResetAt:new Date(Date.parse(unstartedObserved)+18000000).toISOString(), Remaining:{Value:100,Unit:'percent'}});
@@ -811,7 +812,7 @@ try {
     const checked = () => evaluate('document.querySelector("[data-account-status-id=codex-01]")?.getAttribute("aria-checked")');
     const changeExternalStatus = () => { authFiles[0].disabled = !authFiles[0].disabled; authFiles[0].status = authFiles[0].disabled ? 'disabled' : 'active'; };
     const awaitExternalStatus = () => waitFor(async () => await checked() === String(!authFiles[0].disabled), 'External CPA enable/disable stayed stale without a manual refresh', 9000);
-    await evaluate('document.querySelector("[data-page=overview]").click()');
+    await evaluate('document.querySelector("nav [data-page=accounts]").click()');
     await settleRefresh();
     await evaluate('(() => {document.querySelector("[data-account-alias-id=codex-01]").click();document.getElementById("account-alias-value").value="自动刷新主账号";document.getElementById("account-alias-save").click();const mode=document.getElementById("display-mode");mode.value="alias";mode.dispatchEvent(new Event("change"))})()');
     await naturalPolls();
@@ -1214,9 +1215,28 @@ try {
       const layout = await evaluate(`({page:document.body.dataset.page,width:innerWidth,overflow:document.documentElement.scrollWidth>innerWidth,theme:document.documentElement.dataset.theme,refreshVisible:getComputedStyle(document.getElementById('refresh')).display!=='none'&&getComputedStyle(document.getElementById('refresh').parentElement).display!=='none'})`);
       assert.equal(layout.overflow, false, 'Design page overflow: ' + name);
       if (layout.page === 'history') assert.equal(layout.refreshVisible, true, 'Records refresh hidden: ' + name);
+      if (layout.page === 'diagnostics' || layout.page.startsWith('settings/')) {
+        const visible = await evaluate(`(() => {
+          const nav = document.getElementById('primary-navigation');
+          const active = nav.querySelector('[aria-current=page]').getBoundingClientRect(), bounds = nav.getBoundingClientRect();
+          const controls = document.querySelectorAll('.settings-page:not([hidden]) :is(button, a, summary)');
+          return active.left >= bounds.left - 1 && active.right <= bounds.right + 1 && [...controls].every(control => {
+            const box = control.getBoundingClientRect();
+            return !box.width || box.left >= 0 && box.right <= document.documentElement.clientWidth + 1;
+          });
+        })()`);
+        assert.ok(visible, 'Settings navigation or controls clipped: ' + name);
+      }
       layouts.push({name,...layout}); await screenshot(name);
     }
     await evaluate(`localStorage.setItem('cli-proxy-theme',JSON.stringify({state:{theme:'light'},version:0}));dispatchEvent(new StorageEvent('storage',{key:'cli-proxy-theme'}))`);
+    async function captureSettings(prefix, children) {
+      for (const child of children) {
+        await evaluate(`document.querySelector("#primary-navigation [data-page=diagnostics]").click(); document.querySelector('.settings-home a[href="#/settings/${child}"]').click()`);
+        await captureDesign(prefix + 'settings-' + child + '.png');
+      }
+    }
+    await checkNavigation({evaluate, waitFor, screenshot, reload: () => cdp('Page.reload'), networkRequests});
     await captureDesign('overview.png');
     for (const page of ['accounts','query','wake','cards','models','scheduling','diagnostics']) {
       await evaluate(`document.querySelector('[data-page="${page}"]').click()`);
@@ -1224,6 +1244,7 @@ try {
       if(page==='accounts') await evaluate(`document.querySelector('.account-identity')?.click()`);
       await captureDesign(page+'.png');
     }
+    await captureSettings('', ['directory', 'display', 'connection', 'runtime']);
     await evaluate(`document.querySelector('[data-page="history"]').click()`);
     for(const page of ['users','plugin','analysis','tasks']) {
       await evaluate(`document.querySelector('[data-record-page="${page}"]').click()`);
@@ -1241,6 +1262,8 @@ try {
       if(page==='history') await evaluate(`document.querySelector('[data-record-page="users"]').click()`);
       await captureDesign('mobile-'+page+'.png');
     }
+    await captureSettings('mobile-', ['directory', 'display', 'connection', 'runtime']);
+    await evaluate('document.querySelector("#primary-navigation [data-page=history]").click()');
     for (const page of ['plugin','analysis']) {
       await evaluate(`document.querySelector('[data-record-page="${page}"]').click()`);
       await new Promise(resolve=>setTimeout(resolve,300)); await captureDesign('mobile-records-'+page+'.png');
@@ -1252,6 +1275,9 @@ try {
         await evaluate(`document.querySelector('[data-page="${page}"]').click()`);
         await new Promise(resolve=>setTimeout(resolve,350)); await captureDesign(theme+'-'+page+'.png');
       }
+      await evaluate('document.querySelector("#primary-navigation [data-page=diagnostics]").click()');
+      await captureDesign(theme+'-settings.png');
+      await captureSettings(theme+'-', ['directory']);
     }
     assert.equal(exceptions.length,0,JSON.stringify(exceptions)); assert.equal(pageErrors.length,0,JSON.stringify(pageErrors));
     assert.equal(posts.length,0,'Design preview dispatched an upstream task'); assert.equal(patches.length,0,'Design preview changed CPA state');
@@ -1284,7 +1310,7 @@ try {
   assert.equal(await evaluate('document.getElementById("metric-total").textContent'), '24');
   assert.equal(await evaluate('document.getElementById("metric-capacity").textContent'), '16 / 22');
   assert.equal(posts.length, 0, 'Opening the page dispatched a write');
-  assert.equal(await evaluate('document.querySelector("progress").value'), 82);
+  assert.equal(await evaluate('document.querySelector("#accounts progress").value'), 82);
   assert.equal(await evaluate('document.getElementById("auto-wake").disabled'), true);
   assert.equal(await evaluate('document.getElementById("five-hour-query").disabled'), false);
   assert.match(await evaluate('document.getElementById("accounts").rows[0].textContent'), /等待查询 · 手动批量.*后计划查询/);
@@ -1348,13 +1374,13 @@ try {
   await evaluate('document.querySelector("[data-page=query]").click();const queryInput=document.getElementById("settings-excluded");queryInput.focus();queryInput.value="01:00-02:00";queryInput.dispatchEvent(new Event("input"));queryInput.setSelectionRange(1,4);document.getElementById("refresh").onclick()');
   assert.deepEqual(await evaluate('[document.activeElement.id,document.getElementById("settings-excluded").value,document.getElementById("settings-excluded").selectionStart,document.getElementById("settings-excluded").selectionEnd]'), ['settings-excluded', '01:00-02:00', 1, 4], 'Query settings polling changed the draft or cursor');
   await evaluate('document.getElementById("settings-excluded").value="";document.getElementById("settings-excluded").dispatchEvent(new Event("input"))');
-  await evaluate('document.querySelector("[data-page=overview]").click()');
+  await evaluate('document.querySelector("nav [data-page=query]").click();document.getElementById("five-hour-query").closest("details").open=true');
   const initialConfig = structuredClone(queryConfig);
   settingsPostGate = gate();
   await evaluate('document.getElementById("five-hour-query").click()');
   await waitFor(() => settingsPostGate.started, 'Home switch did not POST settings directly');
   assert.deepEqual(JSON.parse(posts[0].body), {revision: 1, config: {...initialConfig, on_five_hour_expiry: true}});
-  await assertOverviewRules();
+  await assertQueryShortcutState();
   await assertRulesLocked();
   assert.equal(await evaluate('document.getElementById("five-hour-query").checked'), true, 'Pending home switch lost its intended state');
   assert.equal(await evaluate('document.getElementById("settings-five-hour").checked'), false, 'Pending home switch modified the editor');
@@ -1363,7 +1389,7 @@ try {
   await assertRulesLocked();
   settingsPostGate.release(); settingsPostGate = undefined;
   await waitFor(() => evaluate('document.getElementById("five-hour-query").checked && !document.getElementById("five-hour-query").disabled'), 'Home switch save not applied');
-  await assertOverviewRules();
+  await assertQueryShortcutState();
   assert.match(await evaluate('document.getElementById("rules-message").textContent'), /已.*(?:保存|应用|生效)/);
   assert.equal(posts.length, 1, 'Home switch submitted more than once');
   assert.equal(settingsRevision, 2);
@@ -1376,7 +1402,7 @@ try {
   const readsBeforeDraft = reads.filter(path => path.endsWith('/overview')).length;
   await waitFor(() => reads.filter(path => path.endsWith('/overview')).length > readsBeforeDraft, 'Settings did not receive actual polling');
   assert.equal(await evaluate('document.getElementById("settings-interval").value'), '90', 'Polling overwrote a dirty draft');
-  await evaluate('document.querySelector("[data-page=overview]").click();document.querySelector("[data-page=query]").click()');
+  await evaluate('document.querySelector("nav [data-page=overview]").click();document.querySelector("nav [data-page=query]").click()');
   assert.equal(await evaluate('document.getElementById("settings-interval").value'), '90', 'Navigation lost the draft');
   assert.equal(posts.length, 1, 'Editing dispatched an automatic write');
   await evaluate('for(const [id,value] of [["settings-interval","20"],["settings-delay-max","4"],["settings-timezone","Mars/Colony"],["settings-excluded","00:00-01:00, 00:30-02:00"]]){const field=document.getElementById(id);field.value=value;field.dispatchEvent(new Event("input"));}');
@@ -1421,19 +1447,19 @@ try {
   const isolatedDraft = await editorDraft(), savedBeforeWeekly = structuredClone(queryConfig), revisionBeforeWeekly = settingsRevision;
   assert.deepEqual(isolatedDraft.map(([id]) => id).sort(), ['settings-automatic', 'settings-five-hour', 'settings-weekly', 'settings-interval', 'settings-interval-minutes', 'settings-timezone', 'settings-delay-min', 'settings-delay-max', 'settings-excluded'].sort(), 'Draft snapshot omitted settings fields');
   assert.equal(posts.filter(post => post.resource === 'settings').length, 3, 'Editor draft dispatched a write');
-  await evaluate('document.querySelector("[data-page=overview]").click()');
+  await evaluate('document.querySelector("nav [data-page=query]").click();document.getElementById("five-hour-query").closest("details").open=true');
   settingsPostGate = gate();
   await clickWhenEnabled('weekly-query');
   await waitFor(() => settingsPostGate.started, 'Weekly home switch did not save');
   assert.deepEqual(JSON.parse(posts.at(-1).body), {revision: revisionBeforeWeekly, config: {...savedBeforeWeekly, on_weekly_expiry: false}}, 'Weekly save included unrelated editor drafts');
-  await assertOverviewRules();
+  await assertQueryShortcutState();
   await assertRulesLocked();
   assert.equal(await evaluate('document.getElementById("weekly-query").checked'), false, 'Pending weekly switch lost its intended state');
   assert.equal(await evaluate('document.getElementById("settings-fields").disabled && document.getElementById("settings-save").disabled'), true, 'Editor can race a home switch save');
   assert.deepEqual(await editorDraft(), isolatedDraft, 'Pending weekly save modified editor drafts');
   settingsPostGate.release(); settingsPostGate = undefined;
   await waitFor(() => evaluate('!document.getElementById("weekly-query").checked && !document.getElementById("weekly-query").disabled'), 'Weekly home save not applied');
-  await assertOverviewRules();
+  await assertQueryShortcutState();
   assert.match(await evaluate('document.getElementById("rules-message").textContent'), /周限额到期查询已关闭并保存/);
   assert.deepEqual(queryConfig, {...savedBeforeWeekly, on_weekly_expiry: false}, 'Weekly save changed other saved settings');
   assert.equal(settingsRevision, revisionBeforeWeekly + 1);
@@ -1446,7 +1472,7 @@ try {
   await assertRulesLocked();
   settingsPostGate.release(); settingsPostGate = undefined;
   await waitFor(() => evaluate('!document.getElementById("five-hour-query").disabled && document.getElementById("rules-message").textContent.includes("未保存")'), 'Known failure did not restore the home switch');
-  await assertOverviewRules();
+  await assertQueryShortcutState();
   assert.equal(await evaluate('document.getElementById("five-hour-query").checked'), true, 'Known failure did not restore saved state');
   assert.equal(await evaluate('document.getElementById("rules-reload").hidden'), true, 'Known rejection was treated as an unknown result');
   assert.deepEqual(queryConfig, savedBeforeFailure);
@@ -1456,7 +1482,7 @@ try {
   await clickWhenEnabled('five-hour-query');
   await waitFor(() => evaluate('!document.getElementById("rules-reload").hidden && document.getElementById("rules-message").textContent.includes("后台设置已变化")'), 'Home 409 did not offer verification');
   assert.deepEqual(JSON.parse(posts.at(-1).body), {revision: revisionBeforeFailure, config: {...savedBeforeFailure, on_five_hour_expiry: false}});
-  await assertOverviewRules();
+  await assertQueryShortcutState();
   assert.equal(await evaluate('document.getElementById("five-hour-query").checked'), true, '409 did not restore last-known state');
   await assertRulesLocked();
   const postsAfterRuleConflict = posts.length, readsBeforeRuleConflict = reads.filter(path => path.endsWith('/overview')).length;
@@ -1479,7 +1505,7 @@ try {
   } catch (error) {
     throw new Error(error.message + ': ' + JSON.stringify(await evaluate('({message:document.getElementById("rules-message").textContent,reloadHidden:document.getElementById("rules-reload").hidden,disabled:document.getElementById("five-hour-query").disabled,status:document.getElementById("rules-status").textContent})')), {cause: error});
   }
-  await assertOverviewRules();
+  await assertQueryShortcutState();
   assert.equal(await evaluate('document.getElementById("five-hour-query").checked'), true, 'Unknown result did not restore last-known state');
   assert.equal(queryConfig.on_five_hour_expiry, false, 'Disconnect fixture must commit before dropping the response');
   assert.equal(settingsRevision, revisionBeforeDisconnect + 1);
@@ -1503,8 +1529,8 @@ try {
   assert.deepEqual(JSON.parse(posts.at(-1).body), {revision: revisionBeforeEditorSave, config: {...savedBeforeEditorSave, interval_seconds: 150}});
   settingsPostGate.release(); settingsPostGate = undefined;
   await waitFor(() => evaluate('document.getElementById("settings-message").textContent.includes("尚未确认") && !document.getElementById("rules-reload").hidden'), 'Unknown editor save did not require verification');
-  await evaluate('document.querySelector("[data-page=overview]").click()');
-  await assertOverviewRules();
+  await evaluate('document.querySelector("nav [data-page=query]").click();document.getElementById("five-hour-query").closest("details").open=true');
+  await assertQueryShortcutState();
   await assertRulesLocked();
   await verifyRules(uncertainEditorDraft);
   assert.equal(await evaluate('document.getElementById("settings-conflict").hidden'), false, 'Editor save uncertainty was cleared without discarding its draft');
@@ -1512,7 +1538,7 @@ try {
   await waitFor(() => evaluate('document.getElementById("settings-interval").value==="150" && document.getElementById("settings-conflict").hidden'), 'Explicit editor reload did not resolve its uncertain save');
   assert.equal(posts.filter(post => post.resource === 'settings').length, 8, 'Settings were automatically retried');
   assert.equal(settingsRevision, 11, 'Unexpected settings revision after explicit saves and verification');
-  await evaluate('document.querySelector("[data-page=overview]").click()');
+  await evaluate('document.querySelector("nav [data-page=accounts]").click()');
   const countdownBefore = await evaluate('document.querySelector(".query-pending").textContent');
   await new Promise(resolve => setTimeout(resolve, 2100));
   assert.notEqual(await evaluate('document.querySelector(".query-pending").textContent'), countdownBefore, 'Queued countdown did not update');
@@ -1540,7 +1566,7 @@ try {
   await evaluate('globalThis.historyDetails=document.querySelector("#history-detail-body .task-results");historyDetails.open=true;globalThis.historySummary=historyDetails.querySelector("summary");historySummary.focus();document.getElementById("refresh").onclick()');
   await waitFor(() => evaluate('!document.getElementById("sync").disabled'), 'History refresh did not finish');
   assert.equal(await evaluate('historyDetails.isConnected && historyDetails.open && document.activeElement===historySummary'), true, 'Query history polling reset expansion or focus');
-  await evaluate('document.querySelector("[data-page=overview]").click()');
+  await evaluate('document.querySelector("nav [data-page=accounts]").click()');
   await waitFor(() => evaluate('!document.getElementById("query").disabled'), 'Batch submission did not finish');
   accountReadGate = {started: false};
   accountReadGate.promise = new Promise(resolve => { accountReadGate.release = resolve; });
@@ -1566,7 +1592,7 @@ try {
   await evaluate('document.getElementById("accounts-search").value="";document.getElementById("accounts-search").dispatchEvent(new Event("input"))');
   await waitFor(() => evaluate('document.getElementById("accounts").rows.length===6'), 'Search did not reset');
   accounts[0].quota.five_hour.Remaining.Value = 11; revision++; accountsRevision++;
-  await waitFor(() => evaluate('document.querySelector("progress").value===11'), 'Background refresh not applied');
+  await waitFor(() => evaluate('document.querySelector("#accounts progress").value===11'), 'Background refresh not applied');
   await evaluate('globalThis.accountQueryButton=document.getElementById("accounts").rows[0].querySelector(".account-query");accountQueryButton.focus()');
   const accountReadsBeforeFocus = reads.filter(path => path.includes('/accounts?')).length;
   accounts[0].quota.weekly.Remaining.Value = 66; revision++; accountsRevision++;
@@ -1683,9 +1709,9 @@ try {
   await screenshot('model-generation-desktop.png');
   assert.equal(reads.some(path => /\/wake-(settings|jobs)/.test(path)), false, 'Legacy capability fallback read unsupported wake APIs');
   const beforeWakeReads = posts.length; wakeCapable = true; revision++;
-  await evaluate('document.querySelector("[data-page=overview]").click()');
+  await evaluate('document.querySelector("nav [data-page=wake]").click()');
   await clickWhenEnabled('refresh');
-  await waitFor(() => evaluate('!document.getElementById("auto-wake").disabled'), 'Wake capability did not enable overview controls');
+  await waitFor(() => evaluate('!document.getElementById("auto-wake").disabled'), 'Wake capability did not enable the wake controls');
   await evaluate('document.querySelector("[data-page=wake]").click()');
   await waitFor(() => evaluate('!document.getElementById("wake-settings-fields").disabled'), 'Wake settings did not load');
   wakeReadGate = gate();
@@ -1702,13 +1728,13 @@ try {
   await clickWhenEnabled('wake-settings-save');
   await waitFor(() => wakeRevision === 1 && evaluate('!document.getElementById("wake-settings-fields").disabled'), 'Disabled wake rules did not save');
   assert.equal(wakeConfig.accounts_per_user, 0.5); assert.equal(wakeConfig.enabled, false);
-  await evaluate('document.getElementById("wake-per-user").value="0.75";document.getElementById("wake-per-user").dispatchEvent(new Event("input"));document.querySelector("[data-page=overview]").click();document.getElementById("auto-wake").click()');
+  await evaluate('document.getElementById("wake-per-user").value="0.75";document.getElementById("wake-per-user").dispatchEvent(new Event("input"));document.getElementById("auto-wake").closest("details").open=true;document.getElementById("auto-wake").click()');
   assert.equal(posts.filter(post => post.resource === 'wake-settings').length, 1, 'Overview enabled wake without spend consent');
   assert.equal(await evaluate('document.getElementById("auto-wake").checked'), false);
   await evaluate('document.getElementById("wake-overview-consent").click()');
   await waitFor(() => wakeRevision === 2 && evaluate('!document.getElementById("auto-wake").disabled'), 'Direct overview auto-wake save did not complete');
   assert.equal(wakeConfig.enabled, true); assert.equal(wakeConfig.accounts_per_user, 0.5, 'Overview saved an unrelated editor draft');
-  assert.equal(await evaluate('document.querySelector("[data-view=overview]").hidden'), false, 'Wake switch navigated away');
+  assert.equal(await evaluate('document.querySelector("[data-view=wake]").hidden'), false, 'Wake switch navigated away');
   assert.equal(await evaluate('document.getElementById("wake-per-user").value'), '0.75', 'Overview save lost the rule draft');
   await evaluate('document.getElementById("auto-wake").click()');
   await waitFor(() => wakeRevision === 3 && evaluate('!document.getElementById("auto-wake").disabled'), 'Disabling automatic wake did not save without consent');
@@ -1721,7 +1747,7 @@ try {
   await clickWhenEnabled('wake-settings-reload');
   await waitFor(() => evaluate('document.getElementById("wake-per-user").value==="0.5" && document.getElementById("wake-settings-conflict").hidden'), 'Explicit wake settings GET did not resolve conflict');
   await evaluate('document.getElementById("wake-account").value="codex-01";document.getElementById("wake-account").dispatchEvent(new Event("input"));document.getElementById("wake-manual-consent").click()');
-  await evaluate('document.querySelector("[data-page=overview]").click()');
+  await evaluate('document.querySelector("nav [data-page=accounts]").click()');
   modelReadGate = gate();
   await evaluate('document.querySelector("#accounts .account-wake").click()');
   await waitFor(() => modelReadGate.started, 'Immediate wake did not verify the saved model');
@@ -1736,7 +1762,7 @@ try {
     reads: reads.filter(path => path.includes('/wake-jobs?')).slice(-12), pageErrors, exceptions}));
   assert.equal(posts.filter(post => post.resource === 'wake-jobs').length, 1, 'Manual wake submitted more than once');
   assert.deepEqual(JSON.parse(posts.find(post => post.resource === 'wake-jobs').body), {account_id: 'codex-01'});
-  assert.equal(await evaluate('!document.querySelector("dialog[open]") && !document.querySelector("[data-view=overview]").hidden'), true, 'Quick wake changed the overview page');
+  assert.equal(await evaluate('!document.querySelector("dialog[open]") && !document.querySelector("[data-view=accounts]").hidden'), true, 'Quick wake changed the accounts page');
   await evaluate('document.querySelector("[data-page=wake]").click()');
   assert.equal(await evaluate('document.getElementById("wake-manual-fields").disabled'), false);
   await clickWhenEnabled('wake-history-refresh'); await clickWhenEnabled('wake-manual-verify');
@@ -1749,12 +1775,12 @@ try {
   assert.equal(await evaluate('wakeResponse.isConnected && wakeResponse.open && document.activeElement===wakeResponseSummary'), true, 'Wake response polling reset the expanded record');
   assert.equal(await evaluate('document.getElementById("metric-total").textContent'), '24', 'Wake changed the quota account pool');
   await screenshot('wake-desktop.png');
-  await evaluate('document.querySelector("[data-page=overview]").click()');
+  await evaluate('document.querySelector("nav [data-page=accounts]").click()');
   for (const width of [768, 390]) {
     await cdp('Emulation.setDeviceMetricsOverride', {width, height: 844, deviceScaleFactor: 1, mobile: false});
     const layout = await evaluate('({width:document.documentElement.clientWidth,scroll:document.documentElement.scrollWidth,wide:Array.from(document.querySelectorAll("body *")).filter(node=>!node.closest(".navigation,.table-scroll")).map(node=>({tag:node.tagName,id:node.id,classes:typeof node.className==="string"?node.className:"",right:Math.round(node.getBoundingClientRect().right)})).filter(node=>node.right>document.documentElement.clientWidth+1).slice(0,12)})');
     assert.ok(layout.scroll <= layout.width, 'Responsive page overflow at ' + width + ': ' + JSON.stringify(layout));
-    assert.equal(await evaluate('getComputedStyle(document.getElementById("account-card")).display !== "none"'), true);
+    assert.equal(await evaluate('document.getElementById("account-card").getClientRects().length > 0'), true);
     await screenshot('responsive-' + width + '.png');
     await evaluate('document.querySelector("[data-page=query]").click()');
     assert.equal(await evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, 'Settings page overflow at ' + width);
@@ -1784,7 +1810,7 @@ try {
       await screenshot('horizontal-navigation-mobile.png');
       await evaluate('document.querySelector("#primary-navigation [data-page=overview]").focus()');
     }
-    await evaluate('document.querySelector("[data-page=overview]").click()');
+    await evaluate('document.querySelector("nav [data-page=accounts]").click()');
   }
   await evaluate(`(() => {
     document.querySelector('[data-page=scheduling]').click();
@@ -2115,7 +2141,7 @@ try {
     assert.equal((await statusState()).checked, String(!authFiles[0].disabled));
   }
   await cdp('Emulation.setDeviceMetricsOverride', {width: 1586, height: 992, deviceScaleFactor: 1, mobile: false});
-  await evaluate('document.querySelector("[data-page=overview]").click()');
+  await evaluate('document.querySelector("nav [data-page=accounts]").click()');
   await waitFor(() => evaluate(`!!document.querySelector(${JSON.stringify(statusSelector('codex-01'))})`), 'Overview switch missing');
   await assertAccountActionLayout();
   const writesBeforeCPAStatus = posts.filter(post => post.resource !== 'sync').length;
@@ -2248,7 +2274,7 @@ try {
     assert.deepEqual(leaked, [], 'Masked/alias mode leaked visible account identities');
     assert.equal(await evaluate('Array.from(document.querySelectorAll("#generation-account-options option"),option=>option.value+" "+option.textContent+" "+option.label).some(value=>/codex-\\d{2}|antigravity-(?:fixture|disabled)/.test(value))'), false, 'Account dropdown suggestions leaked raw identities');
   }
-  await evaluate('document.querySelector("[data-page=overview]").click()');
+  await evaluate('document.querySelector("nav [data-page=accounts]").click()');
   accounts[1].id = 'bravo.fixture@example.test'; accountsRevision++; revision++;
   await waitFor(() => evaluate('document.getElementById("accounts").rows[1]?.querySelector(".account-identity")?.textContent==="bravo.fixture@example.test"'), 'Email display fixture did not reach account rendering');
   const writesBeforeDisplay = posts.length, patchesBeforeDisplay = patches.length;
@@ -2259,7 +2285,7 @@ try {
     await evaluate(`document.querySelector('[data-page="${page}"]').click()`);
     await assertNoVisibleAccountID();
   }
-  await evaluate('document.querySelector("[data-page=overview]").click()');
+  await evaluate('document.querySelector("nav [data-page=accounts]").click()');
   const injectedAlias = '<img src=x onerror=globalThis.aliasExecuted=true>主账号';
   await setAlias('codex-01', injectedAlias);
   await clickWhenEnabled('next');
@@ -2292,6 +2318,7 @@ try {
   assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem(${JSON.stringify(preferenceKey)}))`), {mode: 'alias', aliases: {'codex-01': injectedAlias, 'codex-07': '值班账号'}});
   await cdp('Page.reload');
   await waitFor(() => evaluate('document.getElementById("accounts")?.rows.length===6 && document.getElementById("login-section")?.hidden'), 'Display persistence reload did not connect');
+  await evaluate('document.querySelector("nav [data-page=accounts]").click()');
   assert.equal(await evaluate('document.getElementById("display-mode").value'), 'alias');
   assert.equal(await evaluate('document.querySelector("#accounts .account-identity").textContent'), injectedAlias);
   for (const width of [1586, 390]) {
@@ -2308,7 +2335,7 @@ try {
   assert.equal(posts.length, writesBeforeDisplay, 'Displaying a masked wake action sent a model request');
   assert.equal(await evaluate('document.getElementById("wake-overview-consent-row").hidden'), true, 'Reload repeated acknowledged automatic-wake notice');
   await cdp('Emulation.setDeviceMetricsOverride', {width: 1586, height: 992, deviceScaleFactor: 1, mobile: false});
-  await evaluate('document.querySelector("[data-page=overview]").click();document.querySelector("#accounts .account-query").click()');
+  await evaluate('document.querySelector("nav [data-page=accounts]").click();document.querySelector("#accounts .account-query").click()');
   await waitFor(() => posts.length > writesBeforeDisplay, 'Alias-mode query did not submit');
   assert.deepEqual(JSON.parse(posts.at(-1).body), {kind: 'quota_query', account_id: 'codex-01'}, 'Alias changed the request account ID');
   assert.equal(posts.at(-1).resource, 'jobs');
