@@ -194,46 +194,64 @@ func (s *Store) userTrafficList(ctx context.Context, tx *sql.Tx, f TrafficFilter
 }
 
 func (m *trafficListMetadata) filteredIDs(ctx context.Context, tx *sql.Tx, f TrafficFilter, where string, args []any) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT r.id FROM traffic_requests r WHERE "+where+" ORDER BY r.created_at DESC,r.id DESC", args...)
+	// Stream one chronological request and its ordered attempts at a time.
+	// The detail reader shares selection/recovery rules, but search needs no
+	// token counts, evidence payloads, response details or attempt timing.
+	query := `SELECT r.id,r.request_id,r.project,COALESCE(p.name,''),r.caller,r.session,r.model,r.account_id,r.status,r.created_at,
+ COALESCE(json_extract(r.data,'$.selection_id'),''),COALESCE(json_extract(r.data,'$.reason'),''),
+ a.id,COALESCE(a.selection_id,''),COALESCE(a.account_id,''),COALESCE(a.status,''),COALESCE(a.reason,''),COALESCE(a.executed,0),
+ COALESCE(json_extract(a.data,'$.project'),''),COALESCE(ap.name,''),COALESCE(json_extract(a.data,'$.caller'),''),
+ COALESCE(json_extract(a.data,'$.session'),''),COALESCE(json_extract(a.data,'$.model'),'')
+ FROM traffic_requests r LEFT JOIN traffic_attempts a ON a.request_id=r.id
+ LEFT JOIN routing_projects p ON p.project=r.project
+ LEFT JOIN routing_projects ap ON ap.project=json_extract(a.data,'$.project')
+ WHERE ` + where + ` ORDER BY r.created_at DESC,r.id DESC,a.created_at,a.id`
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	matching := []string{}
-	var batch []string
-	flush := func() error {
-		records, err := readUserTraffic(ctx, tx, "", batch)
-		if err != nil {
-			return err
+	var current TrafficRecord
+	var selection trafficSelection
+	flush := func() {
+		if current.ID == "" {
+			return
 		}
-		for _, r := range records {
-			if trafficMatches(r, f) {
-				matching = append(matching, r.ID)
-				m.add(r)
-			}
+		selection.finish(&current)
+		if trafficMatches(current, f) {
+			matching = append(matching, current.ID)
+			m.add(current)
 		}
-		batch = batch[:0]
-		return nil
 	}
+	var r TrafficRecord
+	var attempt TrafficAttempt
+	var attemptID sql.NullString
+	var projectName string
 	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
+		if err := rows.Scan(&r.ID, &r.RequestID, &r.Project, &r.ProjectName, &r.Caller, &r.Session, &r.Model, &r.AccountID, &r.Status, &r.CreatedAt, &r.SelectionID, &r.Reason,
+			&attemptID, &attempt.SelectionID, &attempt.AccountID, &attempt.Status, &attempt.Reason, &attempt.Executed, &attempt.Project, &projectName, &attempt.Caller, &attempt.Session, &attempt.Model); err != nil {
 			return nil, err
 		}
-		batch = append(batch, id)
-		if len(batch) == 256 {
-			if err = flush(); err != nil {
-				return nil, err
+		if current.ID != r.ID {
+			flush()
+			attempts := current.Attempts[:0]
+			current = r
+			current.Attempts = attempts
+			selection = selectedTrafficAccount(r)
+		}
+		if attemptID.Valid {
+			selection.add(&current, attempt)
+			if attempt.Project != "" {
+				current.ProjectName = projectName
 			}
 		}
 	}
-	if err = rows.Err(); err != nil {
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if len(batch) > 0 {
-		err = flush()
-	}
-	return matching, err
+	flush()
+	return matching, nil
 }
 
 // For a chronological page the summary needs counts and final dimensions,

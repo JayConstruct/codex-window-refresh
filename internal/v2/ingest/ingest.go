@@ -172,7 +172,10 @@ func (c *Consumer) syncInventory(ctx context.Context, instance string) error {
 	return c.checkInventory(ctx, instance, true)
 }
 
-type inventoryStatus struct{ AuthIndex, Status string }
+type inventoryStatus struct {
+	authIndex, directoryStatus string
+	binding, resolvedStatus    string
+}
 
 func (c *Consumer) checkInventory(ctx context.Context, instance string, force bool) error {
 	accounts, err := c.Inventory.Accounts(ctx)
@@ -180,12 +183,25 @@ func (c *Consumer) checkInventory(ctx context.Context, instance string, force bo
 		return err
 	}
 	statuses := make(map[string]inventoryStatus, len(accounts))
+	force = force || instance != c.inventoryInstance
+	pending := make([]int, 0)
+	verified := make(map[string]bool)
 	changed := len(accounts) != len(c.inventoryStatuses)
-	for _, account := range accounts {
-		status := inventoryStatus{account.AuthIndex, account.Status}
-		statuses[account.ID] = status
+	for i, account := range accounts {
 		previous, exists := c.inventoryStatuses[account.ID]
-		changed = changed || !exists || previous != status
+		entry := inventoryStatus{authIndex: account.AuthIndex, directoryStatus: account.Status}
+		same := exists && previous.authIndex == account.AuthIndex && previous.directoryStatus == account.Status
+		if !force && same && (previous.binding != "" || account.Status == "binding_unavailable") {
+			accounts[i].Binding, accounts[i].Status = previous.binding, previous.resolvedStatus
+			entry = previous
+		} else {
+			verified[account.ID] = true
+			changed = true
+			if account.Status != "binding_unavailable" {
+				pending = append(pending, i)
+			}
+		}
+		statuses[account.ID] = entry
 	}
 	if !force && !changed {
 		c.lastStatusCheck = time.Now()
@@ -193,14 +209,11 @@ func (c *Consumer) checkInventory(ctx context.Context, instance string, force bo
 	}
 	jobs := make(chan int)
 	var workers sync.WaitGroup
-	for range 8 {
+	for range min(8, len(pending)) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			for i := range jobs {
-				if accounts[i].Status == "binding_unavailable" {
-					continue
-				}
 				read, cancel := context.WithTimeout(ctx, 3*time.Second)
 				a, e := c.Inventory.Identity(read, accounts[i])
 				cancel()
@@ -213,7 +226,7 @@ func (c *Consumer) checkInventory(ctx context.Context, instance string, force bo
 			}
 		}()
 	}
-	for i := range accounts {
+	for _, i := range pending {
 		select {
 		case jobs <- i:
 		case <-ctx.Done():
@@ -227,7 +240,17 @@ func (c *Consumer) checkInventory(ctx context.Context, instance string, force bo
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err = c.Store.SyncInventory(ctx, accounts); err != nil {
+	for _, account := range accounts {
+		entry := statuses[account.ID]
+		entry.binding, entry.resolvedStatus = account.Binding, account.Status
+		statuses[account.ID] = entry
+	}
+	if force {
+		err = c.Store.SyncInventory(ctx, accounts)
+	} else {
+		err = c.Store.SyncInventoryChanges(ctx, accounts, verified)
+	}
+	if err != nil {
 		return err
 	}
 	publisher, ok := c.Link.(interface {
@@ -239,7 +262,9 @@ func (c *Consumer) checkInventory(ctx context.Context, instance string, force bo
 	if err = publisher.PublishBindings(ctx, instance, accounts); err != nil {
 		return err
 	}
-	c.inventoryInstance, c.lastInventory = instance, time.Now()
-	c.lastStatusCheck, c.inventoryStatuses = c.lastInventory, statuses
+	c.lastStatusCheck, c.inventoryStatuses = time.Now(), statuses
+	if force {
+		c.inventoryInstance, c.lastInventory = instance, c.lastStatusCheck
+	}
 	return nil
 }

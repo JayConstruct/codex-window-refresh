@@ -326,6 +326,9 @@ func TestTrafficListPagesRefreshAfterLateUsageRenamesAndRetention(t *testing.T) 
 	if p := read(filter); p.Summary.Attempts != 1 || p.Records[0].InputTokens == nil || *p.Records[0].InputTokens != 7 {
 		t.Fatal("missing late usage", p)
 	}
+	if p := read(TrafficFilter{Limit: 1, Page: 2, Search: "M"}); p.Total != 2 || p.Records[0].RequestID != "older" {
+		t.Fatal("keyword pagination lost order or total", p)
+	}
 	filter.Search = "新项目"
 	if p := read(filter); p.Total != 0 {
 		t.Fatal(p)

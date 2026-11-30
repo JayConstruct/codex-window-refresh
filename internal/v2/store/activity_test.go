@@ -162,3 +162,26 @@ func TestMissingCompletionBecomesUnknownWithoutKeepingUserActiveForever(t *testi
 		t.Fatal(view)
 	}
 }
+
+func TestBatchCompletionEvictionPreservesNewestArrivalAfterClockRollback(t *testing.T) {
+	s := openTest(t)
+	_, err := s.db.Exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8192)
+	INSERT INTO activity_requests SELECT 'bridge-one','old'||i,'','','completed','2020','2020' FROM n`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := event(1, "completed", "first", "", "")
+	first.At = time.Date(2019, 1, 1, 0, 0, 0, 0, time.UTC)
+	second := event(3, "completed", "second", "", "")
+	second.At = first.At
+	duplicate := first
+	duplicate.Sequence = 2
+	if _, err = s.ApplyEvents(context.Background(), batch(0, first, duplicate, second, event(4, "started", "second", "user", ""))); err != nil {
+		t.Fatal(err)
+	}
+	var count, firstCount, secondCount, oldest, tied int
+	err = s.db.QueryRow(`SELECT count(*),sum(request_id='first'),sum(request_id='second'),sum(request_id='old1'),sum(request_id='old2') FROM activity_requests WHERE phase='completed'`).Scan(&count, &firstCount, &secondCount, &oldest, &tied)
+	if err != nil || count != 8192 || firstCount != 0 || secondCount != 1 || oldest != 0 || tied != 1 {
+		t.Fatal(count, firstCount, secondCount, oldest, tied, err)
+	}
+}

@@ -97,7 +97,7 @@ func (s *Store) Overview(ctx context.Context) (Overview, error) {
 		return o, err
 	}
 	o.QuerySettings.ViewRevision = o.Revision
-	o.Dashboard, err = readDashboard(ctx, tx, o.Revision, o.AccountsRevision, o.Inventory)
+	o.Dashboard, err = s.readDashboard(ctx, tx, o.Revision, o.AccountsRevision, o.Inventory)
 	if err != nil {
 		return o, err
 	}
@@ -219,6 +219,7 @@ func (s *Store) ApplyEvents(ctx context.Context, b events.Batch) (uint64, error)
 		if c.Sequence+1 < b.Earliest {
 			c.Sequence = b.Earliest - 1
 		}
+		completedCount := -1
 		for _, e := range b.Events {
 			if e.Sequence <= c.Sequence {
 				continue
@@ -240,7 +241,7 @@ func (s *Store) ApplyEvents(ctx context.Context, b events.Batch) (uint64, error)
 			} else if e.Kind == "quota_observed" {
 				err = applyQuota(ctx, tx, e)
 			} else {
-				err = applyActivity(tx, ctx, b.Instance, e, &c)
+				err = applyActivity(tx, ctx, b.Instance, e, &c, &completedCount)
 			}
 			if err != nil {
 				return err
@@ -261,7 +262,7 @@ func (s *Store) ApplyEvents(ctx context.Context, b events.Batch) (uint64, error)
 	})
 	return through, err
 }
-func applyActivity(tx *sql.Tx, ctx context.Context, instance string, e events.Event, c *EventCursor) error {
+func applyActivity(tx *sql.Tx, ctx context.Context, instance string, e events.Event, c *EventCursor, completedCount *int) error {
 	var identity, account, phase, started, last string
 	err := tx.QueryRowContext(ctx, "SELECT identity,account_id,phase,started_at,last_event_at FROM activity_requests WHERE bridge_instance=? AND request_id=?", instance, e.RequestID).Scan(&identity, &account, &phase, &started, &last)
 	exists := err == nil
@@ -299,8 +300,22 @@ func applyActivity(tx *sql.Tx, ctx context.Context, instance string, e events.Ev
 		}
 	}
 	if e.Kind == "completed" {
-		if _, err = tx.ExecContext(ctx, "DELETE FROM activity_requests WHERE rowid IN(SELECT rowid FROM activity_requests WHERE phase='completed' ORDER BY last_event_at DESC,rowid DESC LIMIT -1 OFFSET 8191)"); err != nil {
-			return err
+		// Count once per batch. Evict the oldest retained completion before
+		// inserting this one, even when the host clock moves backwards.
+		const capacity = 8192
+		if *completedCount < 0 {
+			if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM activity_requests WHERE phase='completed'").Scan(completedCount); err != nil {
+				return err
+			}
+		}
+		if *completedCount >= capacity {
+			evict := *completedCount - capacity + 1
+			if _, err = tx.ExecContext(ctx, "DELETE FROM activity_requests WHERE rowid IN (SELECT rowid FROM activity_requests WHERE phase='completed' ORDER BY last_event_at,rowid LIMIT ?)", evict); err != nil {
+				return err
+			}
+			*completedCount = capacity
+		} else {
+			*completedCount++
 		}
 	}
 	if e.Kind == "account_selected" {

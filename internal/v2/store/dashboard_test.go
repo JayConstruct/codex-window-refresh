@@ -207,7 +207,7 @@ func TestDashboardSharesOverviewSnapshotAcrossConcurrentInventoryUpdate(t *testi
 	if err = st.SyncInventory(ctx, []Account{{ID: "new-one", AuthIndex: "new-one", Status: "disabled"}, {ID: "new-two", AuthIndex: "new-two", Status: "disabled"}}); err != nil {
 		t.Fatal(err)
 	}
-	dashboard, err := readDashboard(ctx, tx, revision, accountsRevision, view.Inventory)
+	dashboard, err := st.readDashboard(ctx, tx, revision, accountsRevision, view.Inventory)
 	if err != nil || dashboard.Total != 1 || dashboard.Available != 1 || dashboard.Disabled != 0 || dashboard.Revision != view.Revision {
 		t.Fatal("mixed transaction snapshot", dashboard, err)
 	}
@@ -301,5 +301,46 @@ func TestJobSummaryErrorsAreAllowlistedAndListRevisionMatchesSnapshot(t *testing
 	page, err = st.RecentJobsPage(ctx, 1)
 	if err != nil || page.Jobs[0].ID != missing.ID || page.Jobs[0].ErrorCode != "account_not_found" {
 		t.Fatal(page, err)
+	}
+}
+
+func TestDashboardAccountCacheExpiresAtEvidenceBoundaries(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	if err := s.SyncInventory(ctx, []Account{{ID: "account", Status: "available"}}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().UTC()
+	q := dashboardSnapshot(start)
+	observed := start.Add(time.Minute)
+	q.Fields = map[string]quota.Stamp{"permission": {ObservedAt: observed}}
+	q.FiveHour.ResetAt = start.Add(7 * time.Minute)
+	raw, err := json.Marshal(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec("UPDATE accounts SET quota=?", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var revision uint64
+	if err := tx.QueryRow("SELECT accounts_revision FROM view_state").Scan(&revision); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		at                  time.Time
+		capacity, available int
+	}{
+		{start, 0, 0}, {observed, 1, 1}, {start.Add(DashboardQuotaMaxAge), 1, 1},
+		{start.Add(DashboardQuotaMaxAge + time.Nanosecond), 0, 1}, {q.FiveHour.ResetAt, 0, 0}, {observed, 1, 1},
+	} {
+		d, err := s.dashboardAccountTotals(ctx, tx, revision, tc.at)
+		if err != nil || d.Capacity != tc.capacity || d.QuotaAvailable != tc.available {
+			t.Fatalf("at %v: %+v %v", tc.at, d, err)
+		}
 	}
 }

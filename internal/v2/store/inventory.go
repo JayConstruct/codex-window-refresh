@@ -44,6 +44,13 @@ func applyQueryStatus(ctx context.Context, tx *sql.Tx, run Run, observed *Accoun
 }
 
 func (s *Store) SyncInventory(ctx context.Context, accounts []Account) error {
+	return s.SyncInventoryChanges(ctx, accounts, nil)
+}
+
+// SyncInventoryChanges stages the whole directory for removal detection. Only
+// newly verified entries may overwrite newer observations. A nil selection
+// denotes a full verification and advances the shared freshness timestamp.
+func (s *Store) SyncInventoryChanges(ctx context.Context, accounts []Account, verified map[string]bool) error {
 	if len(accounts) > 10000 {
 		return errors.New("inventory_too_large")
 	}
@@ -54,17 +61,17 @@ func (s *Store) SyncInventory(ctx context.Context, accounts []Account) error {
 	}
 	return s.write(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS current_inventory(
- id TEXT PRIMARY KEY, auth_index TEXT NOT NULL, status TEXT NOT NULL, binding TEXT NOT NULL
+ id TEXT PRIMARY KEY, auth_index TEXT NOT NULL, status TEXT NOT NULL, binding TEXT NOT NULL, verified INTEGER NOT NULL
 ); DELETE FROM current_inventory`); err != nil {
 			return err
 		}
-		insert, err := tx.PrepareContext(ctx, "INSERT INTO current_inventory VALUES(?,?,?,?)")
+		insert, err := tx.PrepareContext(ctx, "INSERT INTO current_inventory VALUES(?,?,?,?,?)")
 		if err != nil {
 			return err
 		}
 		defer insert.Close()
 		for _, a := range accounts {
-			if _, err = insert.ExecContext(ctx, a.ID, a.AuthIndex, a.Status, a.Binding); err != nil {
+			if _, err = insert.ExecContext(ctx, a.ID, a.AuthIndex, a.Status, a.Binding, verified == nil || verified[a.ID]); err != nil {
 				return err
 			}
 		}
@@ -79,16 +86,16 @@ func (s *Store) SyncInventory(ctx context.Context, accounts []Account) error {
  observed_at=CASE WHEN accounts.auth_index IS NOT current.auth_index OR COALESCE(previous.binding,'') IS NOT current.binding THEN NULL ELSE accounts.observed_at END,
  updated_at=?
  FROM current_inventory current LEFT JOIN account_bindings previous ON previous.account_id=current.id
- WHERE accounts.id=current.id AND (accounts.auth_index IS NOT current.auth_index OR accounts.status IS NOT current.status OR COALESCE(previous.binding,'') IS NOT current.binding)`, stamp); err != nil {
+ WHERE current.verified AND accounts.id=current.id AND (? OR accounts.auth_index IS NOT current.auth_index OR accounts.status IS NOT current.status OR COALESCE(previous.binding,'') IS NOT current.binding)`, stamp, verified != nil); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO accounts(id,auth_index,status,updated_at)
  SELECT id,auth_index,status,? FROM current_inventory current
- WHERE NOT EXISTS(SELECT 1 FROM accounts WHERE accounts.id=current.id)`, stamp); err != nil {
+ WHERE current.verified AND NOT EXISTS(SELECT 1 FROM accounts WHERE accounts.id=current.id)`, stamp); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO account_bindings(account_id,binding,confirmed_at)
- SELECT id,binding,? FROM current_inventory WHERE true
+ SELECT id,binding,? FROM current_inventory WHERE verified
  ON CONFLICT(account_id) DO UPDATE SET binding=excluded.binding,confirmed_at=excluded.confirmed_at
  WHERE account_bindings.binding IS NOT excluded.binding OR account_bindings.confirmed_at<=? OR account_bindings.confirmed_at>excluded.confirmed_at`, stamp, queryStamp(at.Add(-inventoryBindingCheckpointInterval))); err != nil {
 			return err
@@ -98,6 +105,9 @@ func (s *Store) SyncInventory(ctx context.Context, accounts []Account) error {
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM account_bindings WHERE account_id NOT IN(SELECT id FROM current_inventory)"); err != nil {
 			return err
+		}
+		if verified != nil {
+			return nil
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE inventory_state SET status='ready',error_code='',last_success_at=? WHERE singleton=1", stamp)
 		return err

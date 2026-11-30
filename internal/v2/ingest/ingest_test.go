@@ -331,3 +331,66 @@ func TestBindingInventoryIsCommittedBeforeNativePublicationAndBadAccountIsIsolat
 		t.Fatal(view, err)
 	}
 }
+
+type partialInventory struct {
+	accounts []store.Account
+	calls    atomic.Int32
+	fail     string
+}
+
+func (f *partialInventory) Accounts(context.Context) ([]store.Account, error) {
+	return append([]store.Account(nil), f.accounts...), nil
+}
+func (f *partialInventory) Identity(_ context.Context, a store.Account) (store.Account, error) {
+	f.calls.Add(1)
+	if a.ID == f.fail {
+		return a, errors.New("unavailable")
+	}
+	a.Binding = "proof-" + a.AuthIndex
+	return a, nil
+}
+
+func TestPartialInventoryRetriesFailedBindingsAndKeepsFullVerificationDeadline(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	inv := &partialInventory{accounts: []store.Account{{ID: "a", AuthIndex: "1", Status: "available"}, {ID: "b", AuthIndex: "2", Status: "available"}}, fail: "b"}
+	link := &requestedLink{published: make(chan []store.Account, 1)}
+	c := Consumer{Store: s, Link: link, Inventory: inv}
+	check := func(instance string, force bool, calls int32) []store.Account {
+		t.Helper()
+		if err := c.checkInventory(context.Background(), instance, force); err != nil {
+			t.Fatal(err)
+		}
+		if n := inv.calls.Swap(0); n != calls {
+			t.Fatalf("identity reads %d, want %d", n, calls)
+		}
+		select {
+		case got := <-link.published:
+			return got
+		default:
+			t.Fatal("missing binding snapshot")
+			return nil
+		}
+	}
+	check("bridge", true, 2)
+	full := c.lastInventory
+	inv.fail = ""
+	got := check("bridge", false, 1)
+	if len(got) != 2 || got[0].Binding != "proof-1" || got[1].Binding != "proof-2" {
+		t.Fatal(got)
+	}
+	inv.accounts[1].AuthIndex = "3"
+	got = check("bridge", false, 1)
+	if got[1].Binding != "proof-3" || c.lastInventory != full {
+		t.Fatal(got, c.lastInventory)
+	}
+	inv.accounts = inv.accounts[:1]
+	got = check("bridge", false, 0)
+	if len(got) != 1 || got[0].Binding != "proof-1" {
+		t.Fatal(got)
+	}
+	check("new-bridge", false, 1)
+}

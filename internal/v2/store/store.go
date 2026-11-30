@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -77,11 +78,12 @@ type Run struct {
 	Account Account
 }
 type Store struct {
-	db               *sql.DB
-	lock             *os.File
-	writer           chan struct{}
-	trafficReader    chan struct{}
-	trafficListCache *cachedTrafficList
+	db                *sql.DB
+	lock              *os.File
+	writer            chan struct{}
+	dashboardAccounts atomic.Pointer[cachedDashboardAccounts]
+	trafficReader     chan struct{}
+	trafficListCache  *cachedTrafficList
 }
 
 func ID() string {

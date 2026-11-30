@@ -234,3 +234,27 @@ func BenchmarkSyncUnchangedInventory(b *testing.B) {
 		})
 	}
 }
+
+func TestPartialInventoryUpdatesOnlyVerifiedObservationTimes(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	accounts := inventoryAccounts(2)
+	if err := s.SyncInventory(ctx, accounts); err != nil {
+		t.Fatal(err)
+	}
+	var full string
+	if err := s.db.QueryRow("SELECT last_success_at FROM inventory_state").Scan(&full); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("UPDATE accounts SET status='disabled' WHERE id=?", accounts[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SyncInventoryChanges(ctx, accounts, map[string]bool{accounts[1].ID: true}); err != nil {
+		t.Fatal(err)
+	}
+	var heartbeat, status, verified string
+	err := s.db.QueryRow("SELECT last_success_at,(SELECT status FROM accounts WHERE id=?),(SELECT updated_at FROM accounts WHERE id=?) FROM inventory_state", accounts[0].ID, accounts[1].ID).Scan(&heartbeat, &status, &verified)
+	if err != nil || heartbeat != full || status != "disabled" || verified <= full {
+		t.Fatal(heartbeat, full, status, verified, err)
+	}
+}

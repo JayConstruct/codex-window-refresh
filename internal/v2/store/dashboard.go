@@ -60,34 +60,42 @@ type DashboardEvent struct {
 }
 
 type Dashboard struct {
-	Revision          uint64           `json:"view_revision"`
-	AccountsRevision  uint64           `json:"accounts_revision"`
-	Total             int              `json:"total"`
-	Available         int              `json:"available"`
-	Normal            int              `json:"normal"`
-	QuotaExhausted    int              `json:"quota_exhausted"`
-	QuotaRestricted   int              `json:"quota_restricted"`
-	Disabled          int              `json:"disabled"`
-	Unavailable       int              `json:"unavailable"`
-	Capacity          int              `json:"capacity"`
-	QuotaAvailable    int              `json:"quota_available"`
-	Enabled           int              `json:"enabled"`
-	UnknownEnabled    int              `json:"unknown_enabled"`
-	FiveHourExhausted int              `json:"five_hour_exhausted"`
-	WeeklyExhausted   int              `json:"weekly_exhausted"`
-	UnknownQuota      int              `json:"unknown_quota"`
-	Errors            int              `json:"errors"`
-	Tasks             DashboardTasks   `json:"tasks"`
-	RecentJobs        []JobSummary     `json:"recent_jobs"`
-	ActiveJobs        []JobSummary     `json:"active_jobs"`
-	RecentEvents      []DashboardEvent `json:"recent_events"`
+	Revision         uint64 `json:"view_revision"`
+	AccountsRevision uint64 `json:"accounts_revision"`
+	dashboardAccountCounts
+	Errors       int              `json:"errors"`
+	Tasks        DashboardTasks   `json:"tasks"`
+	RecentJobs   []JobSummary     `json:"recent_jobs"`
+	ActiveJobs   []JobSummary     `json:"active_jobs"`
+	RecentEvents []DashboardEvent `json:"recent_events"`
+}
+
+type dashboardAccountCounts struct {
+	Total             int `json:"total"`
+	Available         int `json:"available"`
+	Normal            int `json:"normal"`
+	QuotaExhausted    int `json:"quota_exhausted"`
+	QuotaRestricted   int `json:"quota_restricted"`
+	Disabled          int `json:"disabled"`
+	Unavailable       int `json:"unavailable"`
+	Capacity          int `json:"capacity"`
+	QuotaAvailable    int `json:"quota_available"`
+	Enabled           int `json:"enabled"`
+	UnknownEnabled    int `json:"unknown_enabled"`
+	FiveHourExhausted int `json:"five_hour_exhausted"`
+	WeeklyExhausted   int `json:"weekly_exhausted"`
+	UnknownQuota      int `json:"unknown_quota"`
+}
+
+func quotaFieldObservedAt(snapshot quota.Snapshot, field string) time.Time {
+	if stamp, exists := snapshot.Fields[field]; exists {
+		return stamp.ObservedAt
+	}
+	return snapshot.ObservedAt
 }
 
 func freshQuotaField(snapshot quota.Snapshot, field string, at time.Time) bool {
-	observed := snapshot.ObservedAt
-	if stamp, exists := snapshot.Fields[field]; exists {
-		observed = stamp.ObservedAt
-	}
+	observed := quotaFieldObservedAt(snapshot, field)
 	return !observed.IsZero() && !observed.After(at) && at.Sub(observed) <= DashboardQuotaMaxAge
 }
 
@@ -139,10 +147,7 @@ func snapshotAvailable(snapshot *quota.Snapshot, at time.Time) bool {
 		return false
 	}
 	for _, field := range []string{"permission", "five_hour", "weekly"} {
-		observed := snapshot.ObservedAt
-		if stamp, exists := snapshot.Fields[field]; exists {
-			observed = stamp.ObservedAt
-		}
+		observed := quotaFieldObservedAt(*snapshot, field)
 		if observed.IsZero() || observed.After(at) {
 			return false
 		}
@@ -252,18 +257,46 @@ func (s *Store) Dashboard(ctx context.Context) (Dashboard, error) {
 	return view.Dashboard, err
 }
 
-func readDashboard(ctx context.Context, tx *sql.Tx, revision, accountsRevision uint64, inventory InventoryStatus) (Dashboard, error) {
-	dashboard := Dashboard{Revision: revision, AccountsRevision: accountsRevision, RecentJobs: []JobSummary{}, ActiveJobs: []JobSummary{}, RecentEvents: []DashboardEvent{}}
+type cachedDashboardAccounts struct {
+	revision    uint64
+	from, until time.Time
+	counts      dashboardAccountCounts
+}
+
+func nextQuotaTransition(snapshot *quota.Snapshot, at, until time.Time) time.Time {
+	consider := func(t time.Time) {
+		if t.After(at) && (until.IsZero() || t.Before(until)) {
+			until = t
+		}
+	}
+	for _, field := range []string{"permission", "five_hour", "weekly"} {
+		observed := quotaFieldObservedAt(*snapshot, field)
+		consider(observed)
+		consider(observed.Add(DashboardQuotaMaxAge + time.Nanosecond))
+	}
+	for _, w := range []*core.WindowEvidence{snapshot.FiveHour, snapshot.Weekly} {
+		if w != nil {
+			consider(w.ResetAt)
+		}
+	}
+	return until
+}
+
+func (s *Store) dashboardAccountTotals(ctx context.Context, tx *sql.Tx, revision uint64, at time.Time) (dashboardAccountCounts, error) {
+	if cached := s.dashboardAccounts.Load(); cached != nil && cached.revision == revision && !at.Before(cached.from) && (cached.until.IsZero() || at.Before(cached.until)) {
+		return cached.counts, nil
+	}
 	rows, err := tx.QueryContext(ctx, "SELECT status,"+accountDisplayStatusSQL+",COALESCE(quota,'') FROM accounts WHERE status!='removed'")
 	if err != nil {
-		return dashboard, err
+		return dashboardAccountCounts{}, err
 	}
 	defer rows.Close()
-	at := time.Now()
+	var dashboard dashboardAccountCounts
+	var until time.Time
 	for rows.Next() {
 		var status, display, raw string
 		if err = rows.Scan(&status, &display, &raw); err != nil {
-			return dashboard, err
+			return dashboardAccountCounts{}, err
 		}
 		dashboard.Total++
 		switch display {
@@ -283,6 +316,9 @@ func readDashboard(ctx context.Context, tx *sql.Tx, revision, accountsRevision u
 			dashboard.Unavailable++
 		}
 		snapshot := decodeQuotaSnapshot([]byte(raw))
+		if snapshot != nil {
+			until = nextQuotaTransition(snapshot, at, until)
+		}
 		known, capacity := snapshotState(snapshot, at)
 		available := status == "available" && snapshotAvailable(snapshot, at)
 		if available {
@@ -310,9 +346,20 @@ func readDashboard(ctx context.Context, tx *sql.Tx, revision, accountsRevision u
 		}
 	}
 	if err = rows.Err(); err != nil {
-		return dashboard, err
+		return dashboardAccountCounts{}, err
 	}
 	rows.Close()
+	s.dashboardAccounts.Store(&cachedDashboardAccounts{revision: revision, from: at, until: until, counts: dashboard})
+	return dashboard, nil
+}
+
+func (s *Store) readDashboard(ctx context.Context, tx *sql.Tx, revision, accountsRevision uint64, inventory InventoryStatus) (Dashboard, error) {
+	dashboard := Dashboard{Revision: revision, AccountsRevision: accountsRevision, RecentJobs: []JobSummary{}, ActiveJobs: []JobSummary{}, RecentEvents: []DashboardEvent{}}
+	counts, err := s.dashboardAccountTotals(ctx, tx, accountsRevision, time.Now().UTC())
+	if err != nil {
+		return dashboard, err
+	}
+	dashboard.dashboardAccountCounts = counts
 	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM jobs WHERE phase IN ('queued','running','blocked')").Scan(&dashboard.Tasks.Active); err != nil {
 		return dashboard, err
 	}

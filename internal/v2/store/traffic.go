@@ -857,6 +857,93 @@ const missingTrafficMetadataSQL = `r.model='' AND r.caller='' AND r.project='' A
 const linkedTrafficAttemptSQL = `EXISTS(SELECT 1 FROM traffic_attempts a WHERE a.request_id=r.id)`
 const userTrafficEvidenceSQL = "NOT (" + missingTrafficMetadataSQL + ") OR " + linkedTrafficAttemptSQL
 
+type trafficSelection struct {
+	account     string
+	reason      string
+	evidence    map[string]any
+	hasDecision bool
+}
+
+func selectedTrafficAccount(r TrafficRecord) trafficSelection {
+	if r.Status == "running" {
+		return trafficSelection{account: r.AccountID}
+	}
+	return trafficSelection{}
+}
+
+func (selection *trafficSelection) add(r *TrafficRecord, a TrafficAttempt) {
+	mergeTrafficMetadata(r, events.Traffic{Project: a.Project, Caller: a.Caller, Session: a.Session, ParentSession: a.ParentSession, Model: a.Model})
+	if selection.account != "" && r.SelectionID != "" && a.AccountID == selection.account && a.SelectionID == r.SelectionID {
+		if !selection.hasDecision || selection.reason == "unknown" {
+			selection.reason, selection.evidence = a.Reason, a.Evidence
+			selection.hasDecision = true
+		}
+	}
+	if !a.Executed {
+		if r.Reason == "unknown" {
+			r.Reason = a.Reason
+			r.Evidence = a.Evidence
+		}
+		if a.Status == "not_sent" && r.Status == "failed" {
+			r.Status = "not_sent"
+		}
+		return
+	}
+	r.Attempts = append(r.Attempts, a)
+	r.AttemptCount++
+	r.Attempted = true
+	if r.AccountID == "" || r.Status != "completed" {
+		r.AccountID = a.AccountID
+	}
+	if r.Status != "completed" || r.AccountID == a.AccountID {
+		r.Reason = a.Reason
+	}
+	addTrafficToken(&r.InputTokens, a.InputTokens)
+	addTrafficToken(&r.OutputTokens, a.OutputTokens)
+	addTrafficToken(&r.CachedTokens, a.CachedTokens)
+	if a.InputTokens != nil || a.OutputTokens != nil {
+		r.ReportedUsageAttempts++
+	}
+	if a.TTFTMS != nil {
+		r.TTFTMS = a.TTFTMS
+	}
+}
+
+func (selection *trafficSelection) finish(r *TrafficRecord) {
+	if account := selection.account; account != "" {
+		// The latest lifecycle selection is current while the request is
+		// running, even if a previous account has already reported usage.
+		// Selection alone still contributes no executed attempts or tokens.
+		r.AccountID = account
+		r.Reason, r.Evidence = "unknown", nil
+		if selection.hasDecision {
+			r.Reason, r.Evidence = selection.reason, selection.evidence
+		}
+	} else if r.AttemptCount == 0 {
+		r.AccountID = ""
+	}
+	if r.Status != "completed" {
+		return
+	}
+	failed := map[string]bool{}
+	completed := false
+	for _, a := range r.Attempts {
+		if a.Status == "failed" {
+			failed[a.AccountID] = true
+		}
+		if a.Status == "completed" && a.AccountID == r.AccountID {
+			completed = true
+		}
+	}
+	if completed {
+		for account := range failed {
+			if account != r.AccountID {
+				r.Recovered = true
+			}
+		}
+	}
+}
+
 func readUserTraffic(ctx context.Context, tx *sql.Tx, detailID string, pageIDs []string) ([]TrafficRecord, error) {
 	query := "SELECT r.id,r.data FROM traffic_requests r WHERE (" + userTrafficEvidenceSQL + ")"
 	order := " ORDER BY r.created_at DESC,r.id DESC"
@@ -881,8 +968,7 @@ func readUserTraffic(ctx context.Context, tx *sql.Tx, detailID string, pageIDs [
 	}
 	records := []TrafficRecord{}
 	indices := map[string]int{}
-	currentAccounts := map[string]string{}
-	currentDecisions := map[string]TrafficAttempt{}
+	var selections []trafficSelection
 	for rows.Next() {
 		var id, raw string
 		if err = rows.Scan(&id, &raw); err != nil {
@@ -895,9 +981,7 @@ func readUserTraffic(ctx context.Context, tx *sql.Tx, detailID string, pageIDs [
 			return nil, err
 		}
 		r.Attempts = []TrafficAttempt{}
-		if r.Status == "running" && r.AccountID != "" {
-			currentAccounts[id] = r.AccountID
-		}
+		selections = append(selections, selectedTrafficAccount(r))
 		indices[id] = len(records)
 		records = append(records, r)
 	}
@@ -939,40 +1023,7 @@ func readUserTraffic(ctx context.Context, tx *sql.Tx, detailID string, pageIDs [
 			return nil, err
 		}
 		r := &records[i]
-		mergeTrafficMetadata(r, events.Traffic{Project: a.Project, Caller: a.Caller, Session: a.Session, ParentSession: a.ParentSession, Model: a.Model})
-		if currentAccounts[id] != "" && r.SelectionID != "" && a.AccountID == currentAccounts[id] && a.SelectionID == r.SelectionID {
-			if previous, ok := currentDecisions[id]; !ok || previous.Reason == "unknown" {
-				currentDecisions[id] = a
-			}
-		}
-		if !a.Executed {
-			if r.Reason == "unknown" {
-				r.Reason = a.Reason
-				r.Evidence = a.Evidence
-			}
-			if a.Status == "not_sent" && r.Status == "failed" {
-				r.Status = "not_sent"
-			}
-			continue
-		}
-		r.Attempts = append(r.Attempts, a)
-		r.AttemptCount++
-		r.Attempted = true
-		if r.AccountID == "" || r.Status != "completed" {
-			r.AccountID = a.AccountID
-		}
-		if r.Status != "completed" || r.AccountID == a.AccountID {
-			r.Reason = a.Reason
-		}
-		addTrafficToken(&r.InputTokens, a.InputTokens)
-		addTrafficToken(&r.OutputTokens, a.OutputTokens)
-		addTrafficToken(&r.CachedTokens, a.CachedTokens)
-		if a.InputTokens != nil || a.OutputTokens != nil {
-			r.ReportedUsageAttempts++
-		}
-		if a.TTFTMS != nil {
-			r.TTFTMS = a.TTFTMS
-		}
+		selections[i].add(r, a)
 	}
 	if err = rows.Err(); err != nil {
 		return nil, err
@@ -1013,38 +1064,7 @@ func readUserTraffic(ctx context.Context, tx *sql.Tx, detailID string, pageIDs [
 	for i := range records {
 		r := &records[i]
 		r.ProjectName = projectNames[r.Project]
-		if account := currentAccounts[r.ID]; account != "" {
-			// The latest lifecycle selection is current while the request is
-			// running, even if a previous account has already reported usage.
-			// Selection alone still contributes no executed attempts or tokens.
-			r.AccountID = account
-			r.Reason, r.Evidence = "unknown", nil
-			if decision, ok := currentDecisions[r.ID]; ok {
-				r.Reason, r.Evidence = decision.Reason, decision.Evidence
-			}
-		} else if r.AttemptCount == 0 {
-			r.AccountID = ""
-		}
-		if r.Status != "completed" {
-			continue
-		}
-		failed := map[string]bool{}
-		completed := false
-		for _, a := range r.Attempts {
-			if a.Status == "failed" {
-				failed[a.AccountID] = true
-			}
-			if a.Status == "completed" && a.AccountID == r.AccountID {
-				completed = true
-			}
-		}
-		if completed {
-			for account := range failed {
-				if account != r.AccountID {
-					r.Recovered = true
-				}
-			}
-		}
+		selections[i].finish(r)
 	}
 
 	return records, nil
