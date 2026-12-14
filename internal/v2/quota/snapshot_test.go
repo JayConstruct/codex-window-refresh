@@ -162,3 +162,25 @@ func TestHeadersRejectConflictsAndNormalizeOnlyAllowedFields(t *testing.T) {
 		t.Fatal("ambiguous headers accepted")
 	}
 }
+
+func TestProPlanFollowsQueryOrderAndBinding(t *testing.T) {
+	at := time.Now().UTC()
+	const usage = "cpa_wham_usage"
+	current := normalized(t, `{"planType":"Pro","rate_limit":{"allowed":true}}`, usage, at, at)
+	merge := func(raw []byte, want string) {
+		t.Helper()
+		next, _, err := Merge(current, raw)
+		var q Snapshot
+		if err != nil || json.Unmarshal(next, &q) != nil || q.PlanType != want || strings.Contains(string(next), "private") {
+			t.Fatalf("got %s, want plan %q, err=%v", next, want, err)
+		}
+		current = next
+	}
+	later := at.Add(time.Second)
+	merge(normalized(t, `{"rate_limit":{"allowed":false}}`, "cpa_websocket_quota", later, later), "pro")
+	const other = `{"plan_type":"private","rate_limit":{"allowed":true}}`
+	merge(normalized(t, other, usage, later, at.Add(-time.Second)), "pro")
+	merge(normalized(t, other, usage, later, later), "other")
+	event := normalized(t, `{"rate_limit":{"allowed":true}}`, "cpa_websocket_quota", later, later)
+	merge([]byte(strings.Replace(string(event), `"binding":"binding"`, `"binding":"new"`, 1)), "")
+}

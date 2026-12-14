@@ -111,11 +111,26 @@ func quotaState(raw []byte, at time.Time) (bool, bool) {
 	return snapshotState(decodeQuotaSnapshot(raw), at)
 }
 
+// Weekly-only Pro balances can be displayed but cannot prove an active five-hour cycle.
+func balanceFields(snapshot *quota.Snapshot) []string {
+	if snapshot == nil || snapshot.Permission == nil || snapshot.Weekly == nil {
+		return nil
+	}
+	if snapshot.FiveHour == nil {
+		if snapshot.PlanType != "pro" {
+			return nil
+		}
+		return []string{"permission", "weekly"}
+	}
+	return []string{"permission", "five_hour", "weekly"}
+}
+
 func snapshotState(snapshot *quota.Snapshot, at time.Time) (bool, bool) {
-	if snapshot == nil || snapshot.Permission == nil || snapshot.FiveHour == nil || snapshot.Weekly == nil {
+	fields := balanceFields(snapshot)
+	if fields == nil {
 		return false, false
 	}
-	for _, field := range []string{"permission", "five_hour", "weekly"} {
+	for _, field := range fields {
 		if !freshQuotaField(*snapshot, field, at) {
 			return false, false
 		}
@@ -124,6 +139,9 @@ func snapshotState(snapshot *quota.Snapshot, at time.Time) (bool, bool) {
 		return false, false
 	}
 	for _, window := range []*core.WindowEvidence{snapshot.FiveHour, snapshot.Weekly} {
+		if window == nil {
+			continue
+		}
 		switch window.State {
 		case core.WindowActive, core.WindowInactive, core.WindowExpired:
 		default:
@@ -136,23 +154,27 @@ func snapshotState(snapshot *quota.Snapshot, at time.Time) (bool, bool) {
 			return false, false
 		}
 	}
-	capacity := *snapshot.Permission == core.PermissionAllowed && snapshot.FiveHour.State == core.WindowActive && snapshot.FiveHour.Remaining.Value > 0 && snapshot.Weekly.State != core.WindowExpired && snapshot.Weekly.Remaining.Value > 0
+	capacity := snapshot.FiveHour != nil && *snapshot.Permission == core.PermissionAllowed && snapshot.FiveHour.State == core.WindowActive && snapshot.FiveHour.Remaining.Value > 0 && snapshot.Weekly.State != core.WindowExpired && snapshot.Weekly.Remaining.Value > 0
 	return true, capacity
 }
 
 // Display availability uses the last reported balance until its reset boundary.
 // Active-window capacity above remains fresh evidence for automatic preparation.
 func snapshotAvailable(snapshot *quota.Snapshot, at time.Time) bool {
-	if snapshot == nil || snapshot.Permission == nil || *snapshot.Permission != core.PermissionAllowed || snapshot.FiveHour == nil || snapshot.Weekly == nil {
+	fields := balanceFields(snapshot)
+	if fields == nil || *snapshot.Permission != core.PermissionAllowed {
 		return false
 	}
-	for _, field := range []string{"permission", "five_hour", "weekly"} {
+	for _, field := range fields {
 		observed := quotaFieldObservedAt(*snapshot, field)
 		if observed.IsZero() || observed.After(at) {
 			return false
 		}
 	}
 	for _, window := range []*core.WindowEvidence{snapshot.FiveHour, snapshot.Weekly} {
+		if window == nil {
+			continue
+		}
 		if window.State != core.WindowActive && window.State != core.WindowInactive && window.State != core.WindowUnknown {
 			return false
 		}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"codex-window-refresh/internal/core"
@@ -22,6 +23,7 @@ type Snapshot struct {
 	Binding       string               `json:"binding"`
 	ObservedAt    time.Time            `json:"observed_at"`
 	ReadStartedAt time.Time            `json:"read_started_at"`
+	PlanType      string               `json:"plan_type,omitempty"`
 	Permission    *core.Permission     `json:"permission,omitempty"`
 	FiveHour      *core.WindowEvidence `json:"five_hour,omitempty"`
 	Weekly        *core.WindowEvidence `json:"weekly,omitempty"`
@@ -43,12 +45,38 @@ func Normalize(raw []byte, headers http.Header, binding, source string, at, star
 		return Snapshot{}, err
 	}
 	s := Snapshot{Source: source, Binding: binding, ObservedAt: at, ReadStartedAt: started, Permission: o.Permission, FiveHour: o.FiveHour, Weekly: o.Weekly, ResetCredits: credits}
+	if class == core.ObservationQuery && err == nil {
+		s.PlanType = usagePlan(raw)
+	}
 	for _, w := range []*core.WindowEvidence{s.FiveHour, s.Weekly} {
 		if w != nil {
 			w.Source = source
 		}
 	}
 	return s, nil
+}
+
+// Persist only the distinction needed by the panel. An explicit change of
+// plan supersedes Pro, while events without a plan retain the last query.
+func usagePlan(raw []byte) string {
+	var data struct {
+		Plan  string `json:"plan_type"`
+		Camel string `json:"planType"`
+	}
+	if json.Unmarshal(raw, &data) != nil {
+		return ""
+	}
+	plan := ""
+	for _, value := range []string{data.Plan, data.Camel} {
+		if strings.TrimSpace(value) == "" {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(value), "pro") {
+			return "other"
+		}
+		plan = "pro"
+	}
+	return plan
 }
 
 // Counts reported by usage reads or bound native quota events share the same
@@ -102,7 +130,7 @@ func Merge(oldRaw, newRaw []byte) ([]byte, bool, error) {
 	if current.Fields == nil {
 		current.Fields = map[string]Stamp{}
 	}
-	for name, present := range map[string]bool{"permission": current.Permission != nil, "five_hour": current.FiveHour != nil, "weekly": current.Weekly != nil, "reset_credits": current.ResetCredits != nil} {
+	for name, present := range map[string]bool{"plan_type": current.PlanType != "", "permission": current.Permission != nil, "five_hour": current.FiveHour != nil, "weekly": current.Weekly != nil, "reset_credits": current.ResetCredits != nil} {
 		if _, exists := current.Fields[name]; present && !exists && !current.ObservedAt.IsZero() {
 			stamp := Stamp{current.Source, current.ObservedAt, current.ReadStartedAt}
 			if stamp.ReadStartedAt.IsZero() {
@@ -124,6 +152,9 @@ func Merge(oldRaw, newRaw []byte) ([]byte, bool, error) {
 		current.Fields[name] = stamp
 		changed = true
 		return true
+	}
+	if accept("plan_type", incoming.PlanType != "") {
+		current.PlanType = incoming.PlanType
 	}
 	if accept("permission", incoming.Permission != nil) {
 		current.Permission = incoming.Permission

@@ -199,3 +199,24 @@ func assertQuotaFreshnessCapacity(t *testing.T, s *Store, capacity, unknown int)
 		}
 	}
 }
+
+func TestWeeklyOnlyProBalanceWithoutFiveHourCapacity(t *testing.T) {
+	s := openTest(t)
+	a := Account{ID: "pro-account", AuthIndex: "index", Binding: "binding", Status: "available"}
+	at := time.Now().UTC().Add(-10 * time.Second)
+	const response = `{"plan_type":"pro","rate_limit":{"allowed":true,"primary_window":{"used_percent":20,"limit_window_seconds":604800,"reset_after_seconds":30000},"secondary_window":null}}`
+	q := finishQuotaFreshnessQuery(t, s, a, "pro", response, at)
+	if q.PlanType != "pro" || q.FiveHour != nil || q.Weekly == nil || !snapshotAvailable(&q, at) || snapshotAvailable(&q, q.Weekly.ResetAt) {
+		t.Fatal("invalid weekly-only balance", q)
+	}
+	assertQuotaFreshnessCapacity(t, s, 0, 0)
+	d, err := s.Dashboard(context.Background())
+	if err != nil || d.QuotaAvailable != 1 {
+		t.Fatal(d, err)
+	}
+	changed := finishQuotaFreshnessQuery(t, s, a, "changed", `{"plan_type":"free","rate_limit":{"allowed":true}}`, at.Add(time.Second))
+	if snapshotAvailable(&changed, at.Add(time.Second)) {
+		t.Fatal("plan change retained Pro eligibility")
+	}
+	assertQuotaFreshnessCapacity(t, s, 0, 1)
+}

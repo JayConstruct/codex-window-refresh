@@ -4960,3 +4960,28 @@ test('a completed manual wake keeps its catch-up read when its write invalidates
   assert.equal(mutations(ui).length, 1);
   await ui.tick(5000);
 });
+
+test('Pro weekly balance is usable without inventing a five-hour window', () => {
+  const now = Date.parse('2026-10-31T00:00:00Z');
+  const quota = {plan_type: 'pro', permission: 'allowed', observed_at: new Date(now).toISOString(),
+    weekly: {State: 'active', ResetAt: new Date(now + 3600000).toISOString(), Remaining: {Value: 80, Unit: 'percent'}}};
+  const account = {status: 'available', quota};
+  const label = (at = now) => CWRPresentation.accountView(account, at).label;
+  assert.equal(windowView(quota, 'five_hour').amount, '未返回');
+  assert.equal(label(), '可用');
+  assert.deepEqual(CWRPresentation.quotaEvidence(account, now), {known: true, usable: false});
+  assert.equal(label(now + 3600000), '窗口待核实');
+  quota.permission = 'blocked';
+  assert.equal(label(), '额度受限');
+  quota.permission = 'allowed';
+  quota.weekly.Remaining.Value = 0;
+  assert.equal(label(), '周额度耗尽');
+  quota.weekly.Remaining.Value = 100;
+  quota.weekly.State = 'unknown';
+  assert.equal(label(), '可用');
+  delete quota.permission;
+  assert.equal(label(), '额度数据不完整');
+  quota.permission = 'allowed';
+  quota.plan_type = 'other';
+  assert.equal(label(), '额度数据不完整');
+});

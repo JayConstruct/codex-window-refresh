@@ -264,6 +264,9 @@
   }
   function windowView(quota, name, now = Date.now()) {
     const window = quota?.[name], remaining = window?.Remaining, value = remaining?.Value;
+    if (name === 'five_hour' && !window && quota?.plan_type === 'pro' && quota.weekly) {
+      return {percent: null, amount: '未返回', reset: ''};
+    }
     const percent = remaining?.Unit === 'percent' && typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
     const source = quota?.fields?.[name]?.source || window?.Source || quota?.source;
     const observedAt = quota?.fields?.[name]?.observed_at || window?.ConfirmedAt || quota?.observed_at;
