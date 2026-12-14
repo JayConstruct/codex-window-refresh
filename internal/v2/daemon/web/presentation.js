@@ -102,6 +102,9 @@
     if (evidence.reason === 'stale') return {label: '正常', kind: 'available', description: 'CPA 账号状态正常；' + fields + '的观测已超过 5 分钟，显示的是上次观测额度。观测时效只影响已核实窗口统计，不表示账号不可用；最近查询可能只更新了其他字段。'};
     if (evidence.reason === 'unconfirmed') return {label: '窗口待核实', kind: 'unavailable', description: '额度数据已更新，但' + fields + '窗口是否已启动尚未确认。100% 剩余额度本身不能证明窗口已启动，查询额度也不会启动窗口。'};
     if (evidence.reason === 'reset_due') return {label: '窗口待核实', kind: 'unavailable', description: fields + '已到重置时间，等待新的窗口证据；不按本地倒计时自动判定恢复。'};
+    if (evidence.reason === 'incomplete' && !account.quota.plan_type && !account.quota.five_hour && account.quota.weekly && account.quota.permission === 'allowed') {
+      return {label: '仅有周额度', kind: 'unavailable', description: '未获取套餐信息和五小时额度。当前只展示周额度，暂不计入可用账号和五小时活动窗口容量。'};
+    }
     if (evidence.reason === 'incomplete') return {label: '额度数据不完整', kind: 'unavailable', description: '尚缺可核实的' + fields + '信息。查询已返回的百分比仍正常展示，未返回字段不推算为可用。'};
     if (evidence.reason === 'future') return {label: '正常', kind: 'available', description: 'CPA 账号状态正常；' + fields + '的观测时间晚于当前页面时间，暂无法判断额度新鲜度，请检查浏览器与后台的系统时间。'};
     if (evidence.reason === 'inactive') return {label: '窗口未启动', kind: 'unavailable', description: '五小时窗口尚未启动，查询额度只读取用量，不发送模型请求。'};

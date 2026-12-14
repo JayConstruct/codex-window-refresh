@@ -15,6 +15,7 @@ type fixtureHost struct {
 	changed   bool
 	gets      int
 	inventory string
+	metadata  string
 }
 
 func (f *fixtureHost) Call(_ context.Context, method string, req, response any) error {
@@ -33,7 +34,7 @@ func (f *fixtureHost) Call(_ context.Context, method string, req, response any) 
 		if f.changed && f.gets > 1 {
 			upstream = "replacement"
 		}
-		raw = `{"auth_index":"i","json":{"type":"codex","account_id":"` + upstream + `","access_token":"fixture-token"}}`
+		raw = `{"auth_index":"i","json":{"type":"codex","account_id":"` + upstream + `","access_token":"fixture-token"` + f.metadata + `}}`
 	default:
 		tpanic(method)
 	}
@@ -93,5 +94,34 @@ func TestKnownBindingRejectsReplacementBeforeHTTP(t *testing.T) {
 	host.changed = true
 	if _, err = c.Query(context.Background(), a); err == nil || err.Error() != "account_binding_changed" {
 		t.Fatal("replacement was not rejected", err)
+	}
+}
+
+func TestWeeklyOnlyPlanFromUsageOrBoundAccount(t *testing.T) {
+	for _, tc := range []struct{ name, metadata, usage, want string }{
+		{"usage Pro 10x", "", `"plan_type":"pro10x",`, "pro"},
+		{"bound Pro 10x", `,"chatgpt_plan_type":"Pro 10x"`, "", "pro"},
+		{"usage ProLite", "", `"plan_type":"prolite",`, "pro"},
+		{"usage ProMax", "", `"plan_type":"promax",`, "pro"},
+		{"bound plan", `,"plan_type":"pro"`, "", "pro"},
+		{"bound ChatGPT plan", `,"chatgpt_plan_type":"ProMax"`, "", "pro"},
+		{"explicit usage wins", `,"plan_type":"pro"`, `"plan_type":"free",`, "other"},
+		{"no plan", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{` + tc.usage + `"rate_limit":{"allowed":true,"primary_window":{"used_percent":22,"limit_window_seconds":604800,"reset_after_seconds":5000}}}`
+			c := &CPA{Host: &fixtureHost{metadata: tc.metadata}, transport: roundTrip(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			raw, err := c.Query(context.Background(), store.Account{ID: "a", AuthIndex: "i", Status: "available"})
+			var result struct {
+				Plan   string          `json:"plan_type"`
+				Weekly json.RawMessage `json:"weekly"`
+				Five   json.RawMessage `json:"five_hour"`
+			}
+			if err != nil || json.Unmarshal(raw, &result) != nil || result.Plan != tc.want || result.Weekly == nil || result.Five != nil || strings.Contains(string(raw), "fixture-token") {
+				t.Fatalf("unexpected weekly quota plan %q, want %q, err=%v", result.Plan, tc.want, err)
+			}
+		})
 	}
 }

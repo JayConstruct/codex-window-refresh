@@ -4985,3 +4985,31 @@ test('Pro weekly balance is usable without inventing a five-hour window', () => 
   quota.plan_type = 'other';
   assert.equal(label(), '额度数据不完整');
 });
+
+test('weekly-only account details explain the plan recognized by the backend', async () => {
+  const accounts = ['pro', 'other', undefined].map((plan, index) => {
+    const account = observedQuotaAccount('weekly-' + index, Date.now() - 1000, 100, 78);
+    account.quota.plan_type = plan;
+    delete account.quota.five_hour;
+    return account;
+  });
+  const ui = panel(url => {
+    if (url.endsWith('/overview')) return [200, quotaOverview(1, 0)];
+    if (url.includes('/task-history?')) return [200, historyPage()];
+    if (url.endsWith('/reset-cards')) return [200, {instance_id: 'a', accounts: [], attempts: []}];
+    return [200, accountPage(1, accounts)];
+  }, {presentation: CWRPresentation});
+  await ui.get('connect').onclick();
+  for (const [index, plan] of ['Pro 系列', '其他套餐', '未获取套餐信息'].entries()) {
+    await openQuotaDetail(ui, index);
+    const detail = ui.get('account-detail').textContent;
+    const five = ui.get('accounts').children[index].children[2].textContent;
+    assert.ok(detail.includes('套餐识别：' + plan));
+    if (plan !== '其他套餐') {
+      assert.equal(five, '未返回');
+      assert.doesNotMatch(detail, /尚无额度数据|额度数据不完整/);
+      assert.match(detail, /78%/);
+    } else assert.match(five, /尚无额度数据/);
+    assert.equal(ui.get('accounts').children[index].children[4].textContent, ['可用', '额度数据不完整', '仅有周额度'][index]);
+  }
+});

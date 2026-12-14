@@ -184,3 +184,21 @@ func TestProPlanFollowsQueryOrderAndBinding(t *testing.T) {
 	event := normalized(t, `{"rate_limit":{"allowed":true}}`, "cpa_websocket_quota", later, later)
 	merge([]byte(strings.Replace(string(event), `"binding":"binding"`, `"binding":"new"`, 1)), "")
 }
+
+func TestWeeklyProPlanVariants(t *testing.T) {
+	at := time.Now().UTC()
+	for plan, want := range map[string]string{
+		"pro": "pro", "ProLite": "pro", "promax": "pro", " PRO ": "pro",
+		"Pro 10x": "pro", "pro10x": "pro", "pro_10x": "pro", "PRO-10X": "pro", "Pro 10×": "pro",
+		"plus": "other", "free": "other", "enterprise": "other", "professional": "other", "pro10x-trial": "other",
+		"": "",
+	} {
+		t.Run(plan, func(t *testing.T) {
+			raw := `{"plan_type":"` + plan + `","rate_limit":{"allowed":true,"primary_window":{"limit_window_seconds":604800,"used_percent":15,"reset_after_seconds":1200},"secondary_window":null}}`
+			q, err := Normalize([]byte(raw), nil, "binding", "cpa_wham_usage", at, at)
+			if err != nil || q.PlanType != want || q.FiveHour != nil || q.Weekly == nil {
+				t.Fatalf("plan=%q want=%q err=%v", q.PlanType, want, err)
+			}
+		})
+	}
+}

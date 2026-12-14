@@ -46,7 +46,7 @@ func Normalize(raw []byte, headers http.Header, binding, source string, at, star
 	}
 	s := Snapshot{Source: source, Binding: binding, ObservedAt: at, ReadStartedAt: started, Permission: o.Permission, FiveHour: o.FiveHour, Weekly: o.Weekly, ResetCredits: credits}
 	if class == core.ObservationQuery && err == nil {
-		s.PlanType = usagePlan(raw)
+		s.PlanType = PlanFromMetadata(raw)
 	}
 	for _, w := range []*core.WindowEvidence{s.FiveHour, s.Weekly} {
 		if w != nil {
@@ -56,25 +56,29 @@ func Normalize(raw []byte, headers http.Header, binding, source string, at, star
 	return s, nil
 }
 
-// Persist only the distinction needed by the panel. An explicit change of
+// PlanFromMetadata extracts only the distinction needed by the panel. An explicit change of
 // plan supersedes Pro, while events without a plan retain the last query.
-func usagePlan(raw []byte) string {
+func PlanFromMetadata(raw []byte) string {
 	var data struct {
-		Plan  string `json:"plan_type"`
-		Camel string `json:"planType"`
+		Plan    string `json:"plan_type"`
+		Camel   string `json:"planType"`
+		ChatGPT string `json:"chatgpt_plan_type"`
 	}
 	if json.Unmarshal(raw, &data) != nil {
 		return ""
 	}
 	plan := ""
-	for _, value := range []string{data.Plan, data.Camel} {
-		if strings.TrimSpace(value) == "" {
+	for _, value := range []string{data.Plan, data.Camel, data.ChatGPT} {
+		// Accept explicit 10x labels while keeping unrelated plans out of Pro.
+		label := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(value)), "×", "x")
+		switch label {
+		case "":
 			continue
-		}
-		if !strings.EqualFold(strings.TrimSpace(value), "pro") {
+		case "pro", "prolite", "promax", "pro10x", "pro 10x", "pro_10x", "pro-10x":
+			plan = "pro"
+		default:
 			return "other"
 		}
-		plan = "pro"
 	}
 	return plan
 }

@@ -114,6 +114,7 @@ type credential struct {
 	ProxyCamel string `json:"proxyUrl"`
 	ProxyDash  string `json:"proxy-url"`
 	ProxyUpper string `json:"proxyURL"`
+	planType   string
 	status     string
 	statusAt   string
 }
@@ -167,6 +168,7 @@ func (c *CPA) readBindingFor(ctx context.Context, a store.Account, requireAvaila
 	if len(raw.JSON) > 1<<20 || raw.Index != a.AuthIndex || json.Unmarshal(raw.JSON, &cred) != nil || cred.Type != "codex" || strings.TrimSpace(cred.Upstream) == "" {
 		return credential{}, errors.New("account_binding_changed")
 	}
+	cred.planType = quota.PlanFromMetadata(raw.JSON)
 	if cred.Token == "" {
 		cred.Token = cred.Fallback
 	}
@@ -267,6 +269,11 @@ func (c *CPA) query(ctx context.Context, a store.Account, observed **store.Accou
 	observation, err := quota.Normalize(resp.Body, nil, bindingID(a, cred.Upstream), "cpa_wham_usage", at, started)
 	if err != nil {
 		return nil, errors.New("quota_response_unrecognized")
+	}
+	// Prefer the usage response. Only use stable metadata from the same
+	// binding when the response omits the plan.
+	if observation.PlanType == "" && cred.planType == after.planType {
+		observation.PlanType = after.planType
 	}
 	// Only normalized, allowlisted fields reach durable storage.
 	return json.Marshal(observation)

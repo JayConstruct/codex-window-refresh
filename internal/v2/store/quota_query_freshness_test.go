@@ -220,3 +220,15 @@ func TestWeeklyOnlyProBalanceWithoutFiveHourCapacity(t *testing.T) {
 	}
 	assertQuotaFreshnessCapacity(t, s, 0, 1)
 }
+
+func TestPro10xReplacesPreviouslyUnrecognizedPlan(t *testing.T) {
+	s := openTest(t)
+	a := Account{ID: "pro-account", AuthIndex: "index", Binding: "binding", Status: "available"}
+	at := time.Now().UTC().Add(-10 * time.Second)
+	finishQuotaFreshnessQuery(t, s, a, "before", `{"plan_type":"other","rate_limit":{"allowed":true}}`, at)
+	q := finishQuotaFreshnessQuery(t, s, a, "after", `{"plan_type":"pro_10x","rate_limit":{"allowed":true,"primary_window":null,"secondary_window":{"used_percent":22,"limit_window_seconds":604800,"reset_after_seconds":30000}}}`, at.Add(time.Second))
+	if q.PlanType != "pro" || q.FiveHour != nil || !snapshotAvailable(&q, at.Add(time.Second)) {
+		t.Fatal("weekly Pro 10x balance not recognized after upgrade", q)
+	}
+	assertQuotaFreshnessCapacity(t, s, 0, 0)
+}

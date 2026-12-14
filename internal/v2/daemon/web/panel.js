@@ -264,7 +264,7 @@
   }
   function windowView(quota, name, now = Date.now()) {
     const window = quota?.[name], remaining = window?.Remaining, value = remaining?.Value;
-    if (name === 'five_hour' && !window && quota?.plan_type === 'pro' && quota.weekly) {
+    if (name === 'five_hour' && !window && quota?.weekly && (!quota.plan_type || quota.plan_type === 'pro')) {
       return {percent: null, amount: '未返回', reset: ''};
     }
     const percent = remaining?.Unit === 'percent' && typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
@@ -2083,7 +2083,7 @@
       }
       source.dataset.observedAt = view.observedAt || ''; source.dataset.quotaSource = view.source;
       cell.append(source);
-    } else cell.append(element('small', 'quota-reset', '尚无额度数据'));
+    } else if (!view.amount) cell.append(element('small', 'quota-reset', '尚无额度数据'));
     return cell;
   }
   function renderAccounts() {
@@ -2231,6 +2231,8 @@
     const quota = element('section', 'detail-section detail-quota'); quota.append(element('h3', '', '额度概况'));
     for (const [key, label] of [['five_hour', '五小时剩余'], ['weekly', '周额度剩余']]) { const row = element('div', 'detail-quota-row'); row.append(element('strong', '', label), renderQuota(account.quota, key)); quota.append(row); }
     quota.append(element('p', 'field-help', '观测来源：' + sourceText(account.quota?.source) + ' · 数据更新：' + age(account.observed_at))); rows.push(quota);
+    const plan = account.quota?.plan_type;
+    if (account.quota) quota.append(element('p', 'field-help', '套餐识别：' + (plan === 'pro' ? 'Pro 系列' : plan === 'other' ? '其他套餐' : '未获取套餐信息')));
     if (displayedState.description) quota.append(element('p', 'field-help quota-status-explanation', displayedState.description));
     const cards = resetData?.accounts?.find(item => item.account_id === account.id || item.id === account.id), cardSection = element('section', 'detail-section');
     cardSection.append(element('h3', '', '重置卡'), element('p', '', cards ? '可用 ' + (cards.available_count ?? cards.summary?.available_count ?? cards.credits?.availableCount ?? '未知') + ' 张' : '尚无已观测卡片详情'));
