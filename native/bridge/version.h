@@ -1,1 +1,1 @@
-#define CWR_VERSION "0.2.0-rc.40"
+#define CWR_VERSION "0.2.0-rc.46"

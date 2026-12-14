@@ -338,6 +338,31 @@ class NativeBridge(unittest.TestCase):
     def sticky_completed(self, request_id, metadata, outcome='succeeded', status=200):
         self.call('request.complete', {'RequestID': request_id, 'Metadata': metadata, 'Outcome': outcome, 'StatusCode': status, 'Error':'private-error-not-retained'})
 
+    def test_pro_preference_and_weekly_spare(self):
+        snapshot = self.routing_snapshot([{'project':'work', 'accounts':['a']}], cap=20)
+        pro = snapshot['accounts'][1]
+        pro.update(pro=True, weekly_only_remaining=80)
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(self.sticky_pick('old')[1]['AuthID'], 'a')
+        snapshot['config'].update(prefer_pro=True, early_switch_percent=5, standby_query_percent=10)
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(self.sticky_pick('old')[1]['AuthID'], 'a')
+        self.assertEqual(self.sticky_pick('new')[1]['AuthID'], 'b')
+        self.assertEqual(self.sticky_pick('project', project='work')[1]['AuthID'], 'a')
+        request = self.routing_request(session='priority')
+        request['Candidates'][0]['Priority'] = 10
+        self.assertEqual(self.call('scheduler.pick', request)['result']['AuthID'], 'a')
+        snapshot['identities'][0].update(five_hour_remaining=4, five_hour_valid_until=int(time.time())+120)
+        pro['weekly_only_remaining'] = 5
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(self.sticky_pick('old')[1]['AuthID'], 'a')
+        pro['weekly_only_remaining'] = 80
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(self.sticky_pick('old')[1]['AuthID'], 'b')
+        pro['valid_until'] = int(time.time())-1
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(self.sticky_pick('expired')[1]['AuthID'], 'a')
+
     def test_five_hour_switch_respects_threshold_pin_and_reservations(self):
         snapshot = self.routing_snapshot([{'project': 'work', 'accounts': ['a']}], cap=32)
         snapshot['config'].update(early_switch_percent=5, standby_query_percent=10)

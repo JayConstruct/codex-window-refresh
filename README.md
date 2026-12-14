@@ -2,7 +2,7 @@
 
 CLIProxyAPI 的 Codex 账号额度查询与窗口唤醒插件，插件 ID 为 `codex-window-refresh`。当前主线为 **V2：C 原生接入层 + 独立 Go 后台 + SQLite**。
 
-当前后台与客户端安装包为 **v0.2.0-rc.45**，原生接入层为 **v0.2.0-rc.40**，数据库为 **schema 12**。本版改进了 Pro 10x、ProLite 和 ProMax 的套餐识别。升级后请重新查询一次额度，并在账号详情中查看识别结果。升级步骤见 [发布说明](docs/releases/v0.2.0-rc.45.md)。
+当前后台与客户端安装包为 **v0.2.0-rc.46**，原生接入层为 **v0.2.0-rc.46**，数据库为 **schema 12**。本版支持仅返回周额度的 Pro 账号参与调度，并提供可选的 Pro 优先策略。升级后请重新查询一次额度，并在账号详情中查看识别结果。升级步骤见 [发布说明](docs/releases/v0.2.0-rc.46.md)。
 
 ## 安装与更新
 
@@ -10,10 +10,10 @@ CLIProxyAPI 的 Codex 账号额度查询与窗口唤醒插件，插件 ID 为 `c
 
 ```sh
 curl -fSL https://raw.githubusercontent.com/JayConstruct/codex-window-refresh/main/scripts/install-v2.sh -o /tmp/cwr-v2-install.sh
-sudo bash /tmp/cwr-v2-install.sh --version v0.2.0-rc.45 --restart
+sudo bash /tmp/cwr-v2-install.sh --version v0.2.0-rc.46 --restart
 ```
 
-已安装 rc.40 至 rc.44 的用户可用 `--version v0.2.0-rc.45` 或 `--version latest` 更新后台。若接入层文件校验一致且无需清理旧服务环境，可省略 `--restart`。安装器按数值选择最新已发布的 V2，包括 rc；从 rc.39 或更早版本升级须显式 `--restart`，同时更新后台与接入层并重启 CPA，加载支持提前换号的接入层。完成后强制刷新网页。首次切换成功后会清除本插件的 V1 策略、状态、旧版本及临时恢复副本；后续更新保留 V2 数据。升级前应另存一致备份，schema 12 不能由旧后台直接打开，回退须恢复与旧后台匹配的数据库。
+从 rc.45 或更早版本升级时，请使用 `--restart` 重启 CPA，加载支持 Pro 调度的原生接入层。完成后强制刷新网页。首次切换成功后会清除本插件的 V1 策略、状态、旧版本及临时恢复副本；后续更新保留 V2 数据。升级前应另存一致备份，schema 12 不能由旧后台直接打开，回退须恢复与旧后台匹配的数据库。
 
 完整参数、用户服务、离线安装与失败恢复见 [V2 安装指南](docs/user/install.md)。下载与 SHA-256 校验文件见 [Releases](https://github.com/JayConstruct/codex-window-refresh/releases)。
 

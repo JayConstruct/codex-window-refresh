@@ -323,7 +323,7 @@ static int indexed_candidate(CandidateIndex *map,size_t count,const char *id) {
     CandidateIndex key={.id=id};CandidateIndex *found=bsearch(&key,map,count,sizeof(*map),compare_candidate);return found?found->index:-1;
 }
 typedef struct {
-    int priority,group,fresh;
+    int priority,group,fresh,pro;
     int64_t urgency;
     unsigned load,order;
 } CandidateRank;
@@ -332,6 +332,7 @@ static int compare_rank(const CandidateRank *a,const CandidateRank *b) {
     if(a->priority!=b->priority)return a->priority>b->priority?-1:1;
     if(a->group!=b->group)return a->group>b->group?-1:1;
     if(a->fresh!=b->fresh)return a->fresh>b->fresh?-1:1;
+    if(a->pro!=b->pro)return a->pro>b->pro?-1:1;
     if(a->urgency!=b->urgency)return a->urgency<b->urgency?-1:1;
     if(a->load!=b->load)return a->load<b->load?-1:1;
     return (a->order>b->order)-(a->order<b->order);
@@ -342,13 +343,30 @@ static int compare_standby(const void *left,const void *right) {
     const StandbyCandidate *a=left,*b=right;
     return compare_rank(&a->rank,&b->rank);
 }
-static double five_hour_remaining(J *state,time_t wall) {
-    J *value=get(state,"five_hour_remaining");
-    if(!value || json_object_get_int64(get(state,"five_hour_valid_until"))<=wall)return -1;
+static double percentage(J *value) {
+    if(!value)return -1;
     int type=json_object_get_type(value);
     if(type!=2 && type!=3)return -1;
     double remaining=json_object_get_double(value);
     return remaining>=0 && remaining<=100?remaining:-1;
+}
+
+static double five_hour_remaining(J *state,time_t wall) {
+    if(json_object_get_int64(get(state,"five_hour_valid_until"))<=wall)return -1;
+    return percentage(get(state,"five_hour_remaining"));
+}
+
+// Weekly-only Pro can be a spare, but cannot trigger a five-hour switch.
+static double spare_remaining(J *state,time_t wall) {
+    double remaining=five_hour_remaining(state,wall);
+    const char *id=text(get(state,"id"));
+    if(remaining>=0 || !id)return remaining;
+    J *accounts=get(snapshot,"accounts");
+    int index=object_index(accounts,id);
+    if(index<0)return -1;
+    J *account=json_object_array_get_idx(accounts,(size_t)index);
+    if(!json_object_get_int(get(account,"pro")) || json_object_get_int64(get(account,"valid_until"))<=wall)return -1;
+    return percentage(get(account,"weekly_only_remaining"));
 }
 
 // Short-lived lists contain only identities (including credential binding)
@@ -396,7 +414,7 @@ static void advance_preparation(Preparation *plan,time_t now,time_t wall) {
     for(size_t i=0;i<plan->count;i++) {
         J *state=current_identity(plan->candidates[i].identity);
         if(!state)continue;
-        double spare=five_hour_remaining(state,wall);
+        double spare=spare_remaining(state,wall);
         if(spare>threshold){clear_preparation(plan);return;}
         if(json_object_get_int(get(state,"standby_pending")))return;
         if(spare<0) {
@@ -468,13 +486,14 @@ static int choose_new(J *candidates,J *preference,const Affinity *own,time_t now
         int64_t reset=json_object_get_int64(get(account,"reset_at")),card=json_object_get_int64(get(account,"card_expiry")),urgency=INT64_MAX;
         if(fresh&&json_object_get_int(get(config,"prefer_reset"))&&reset>wall)urgency=reset;
         if(fresh&&card>wall&&card<urgency)urgency=card;
-        CandidateRank rank={priority,(int)groups[i],fresh,urgency,loads[i],(unsigned)k};
+        int pro=fresh&&json_object_get_int(get(config,"prefer_pro"))&&json_object_get_int(get(account,"pro"));
+        CandidateRank rank={priority,(int)groups[i],fresh,pro,urgency,loads[i],(unsigned)k};
         if(low) {
             if(!strcmp(id,text(get(low,"id"))))continue;
             J *state=identity(id);
             const char *status=text(get(state,"status"));
             if(!status || strcmp(status,"available"))continue;
-            double remaining=five_hour_remaining(state,wall);
+            double remaining=spare_remaining(state,wall);
             if(remaining<0 && unknown) {
                 rank.order=(unsigned)i;
                 unknown[unknown_count++]=(StandbyCandidate){rank,state};

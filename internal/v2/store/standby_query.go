@@ -12,6 +12,9 @@ import (
 )
 
 func standbyReset(q quota.Snapshot, binding string) time.Time {
+	if q.Binding == binding && q.FiveHour == nil && q.PlanType == "pro" && q.Weekly != nil {
+		return q.Weekly.ResetAt
+	}
 	if q.Binding == binding && q.FiveHour != nil {
 		return q.FiveHour.ResetAt
 	}
@@ -56,7 +59,8 @@ func applyStandbyQuery(ctx context.Context, tx *sql.Tx, e events.Event, at time.
 	}
 	if json.Unmarshal([]byte(targetRaw), &target) == nil && target.Binding == account.Binding {
 		value, _ := routingFiveHour(target, c.QuotaMaxAgeSeconds, at)
-		if value != nil || routingExhausted(target, c.QuotaMaxAgeSeconds, at) {
+		valid, _ := routingEvidence(target, c.QuotaMaxAgeSeconds, at)
+		if value != nil || !valid.IsZero() || routingExhausted(target, c.QuotaMaxAgeSeconds, at) {
 			return nil
 		}
 	}

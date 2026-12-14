@@ -3295,7 +3295,7 @@
   }
   function schedulingDraft() {
     const c = JSON.parse(JSON.stringify(schedulingSaved.config));
-    c.enabled = $('routing-enabled').checked; c.prefer_reset = $('routing-reset').checked;
+    c.enabled = $('routing-enabled').checked; c.prefer_pro = $('routing-pro').checked; c.prefer_reset = $('routing-reset').checked;
     c.subagent_affinity = $('routing-subagent').checked; c.rebind_on = $('routing-rebind').value;
     const number = (id, title, min, max) => {
       const value = $(id).value.trim(), n = value ? Number(value) : NaN;
@@ -3340,7 +3340,7 @@
     return c;
   }
   function fillScheduling(c) {
-    $('routing-enabled').checked = c.enabled; $('routing-reset').checked = c.prefer_reset;
+    $('routing-enabled').checked = c.enabled; $('routing-pro').checked = !!c.prefer_pro; $('routing-reset').checked = c.prefer_reset;
     $('routing-subagent').checked = c.subagent_affinity !== false; $('routing-rebind').value = c.rebind_on || 'quota';
     for (const [key, id] of Object.entries(schedulingNumbers)) $(id).value = c[key];
     $('cards-enabled').checked = c.cards.enabled; $('cards-auto').checked = c.cards.auto_consume;
@@ -3361,7 +3361,7 @@
   function schedulingInputSignature() {
     return JSON.stringify([
       ...[...Object.values(schedulingNumbers), ...Object.values(cardNumbers), 'routing-projects', 'routing-rebind'].map(id => $(id).value),
-      ...['routing-enabled', 'routing-reset', 'routing-subagent', 'cards-enabled', 'cards-auto'].map(id => $(id).checked),
+      ...['routing-enabled', 'routing-pro', 'routing-reset', 'routing-subagent', 'cards-enabled', 'cards-auto'].map(id => $(id).checked),
       routingProjects.map(row => [row.project, row.name || '', row.accounts, row.directories])
     ]);
   }

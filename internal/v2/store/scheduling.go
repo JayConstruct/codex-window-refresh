@@ -80,12 +80,14 @@ func (s *Store) SaveScheduling(ctx context.Context, expected uint64, c policy.Sc
 }
 
 type RoutingAccount struct {
-	ID         string `json:"id"`
-	Index      string `json:"-"`
-	Binding    string `json:"-"`
-	ValidUntil int64  `json:"valid_until"`
-	ResetAt    int64  `json:"reset_at"`
-	CardExpiry int64  `json:"card_expiry"`
+	Pro                 bool     `json:"pro,omitempty"`
+	WeeklyOnlyRemaining *float64 `json:"weekly_only_remaining,omitempty"`
+	ID                  string   `json:"id"`
+	Index               string   `json:"-"`
+	Binding             string   `json:"-"`
+	ValidUntil          int64    `json:"valid_until"`
+	ResetAt             int64    `json:"reset_at"`
+	CardExpiry          int64    `json:"card_expiry"`
 }
 type RoutingSnapshot struct {
 	Config     policy.SchedulingConfig `json:"config"`
@@ -199,6 +201,10 @@ func (s *Store) RoutingSnapshot(ctx context.Context, at time.Time) (RoutingSnaps
 		if valid.IsZero() {
 			continue
 		}
+		a.Pro = q.PlanType == "pro"
+		if q.FiveHour == nil {
+			a.WeeklyOnlyRemaining = &q.Weekly.Remaining.Value
+		}
 		a.ValidUntil = valid.Unix()
 		a.ResetAt = reset.Unix()
 		if reset.IsZero() {
@@ -263,21 +269,29 @@ func routingExhausted(q quota.Snapshot, maxAge int, at time.Time) bool {
 	return false
 }
 func routingEvidence(q quota.Snapshot, maxAge int, at time.Time) (time.Time, time.Time) {
-	if q.Permission == nil || *q.Permission != core.PermissionAllowed {
+	if balanceFields(&q) == nil || *q.Permission != core.PermissionAllowed {
 		return time.Time{}, time.Time{}
 	}
 	valid := at.Add(time.Duration(maxAge) * time.Second)
 	var reset time.Time
 	for name, w := range map[string]*core.WindowEvidence{"five_hour": q.FiveHour, "weekly": q.Weekly} {
+		if w == nil { // balanceFields permits only weekly-only Pro here.
+			continue
+		}
 		stamp := q.Fields[name].ObservedAt
 		if stamp.IsZero() {
 			stamp = q.ObservedAt
 		}
 		until := stamp.Add(time.Duration(maxAge) * time.Second)
-		if w == nil || stamp.After(at.Add(time.Second)) || !until.After(at) || w.Remaining == nil || w.Remaining.Unit != "percent" || w.Remaining.Value <= 0 || w.Remaining.Value > 100 {
+		if stamp.After(at.Add(time.Second)) || !until.After(at) || w.Remaining == nil || w.Remaining.Unit != "percent" || w.Remaining.Value <= 0 || w.Remaining.Value > 100 {
 			return time.Time{}, time.Time{}
 		}
-		if w.State != core.WindowActive && w.State != core.WindowInactive {
+		// A full weekly placeholder proves the balance, not reset urgency.
+		if q.FiveHour == nil && w.State == core.WindowUnknown && w.Remaining.Value == 100 && w.ResetAt.After(at) {
+			if w.ResetAt.Before(until) {
+				until = w.ResetAt
+			}
+		} else if w.State != core.WindowActive && w.State != core.WindowInactive {
 			return time.Time{}, time.Time{}
 		}
 		if until.Before(valid) {

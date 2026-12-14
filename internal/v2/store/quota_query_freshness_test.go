@@ -214,7 +214,23 @@ func TestWeeklyOnlyProBalanceWithoutFiveHourCapacity(t *testing.T) {
 	if err != nil || d.QuotaAvailable != 1 {
 		t.Fatal(d, err)
 	}
+	routing, err := s.RoutingSnapshot(context.Background(), at)
+	if err != nil || len(routing.Accounts) != 1 || !routing.Accounts[0].Pro || routing.Accounts[0].WeeklyOnlyRemaining == nil || *routing.Accounts[0].WeeklyOnlyRemaining != 80 || routing.Accounts[0].ResetAt != q.Weekly.ResetAt.Unix() {
+		t.Fatal(routing, err)
+	}
+	if valid, _ := routingEvidence(q, 300, at.Add(300*time.Second)); !valid.IsZero() {
+		t.Fatal("stale weekly balance gained priority")
+	}
+	q.Weekly.State = core.WindowUnknown
+	q.Weekly.Remaining.Value = 100
+	q.Weekly.ResetAt = at.Add(time.Minute)
+	if valid, reset := routingEvidence(q, 300, at); !valid.Equal(q.Weekly.ResetAt) || !reset.IsZero() {
+		t.Fatal("unused weekly Pro balance must not create reset urgency", valid, reset)
+	}
 	changed := finishQuotaFreshnessQuery(t, s, a, "changed", `{"plan_type":"free","rate_limit":{"allowed":true}}`, at.Add(time.Second))
+	if valid, _ := routingEvidence(changed, 300, at.Add(time.Second)); !valid.IsZero() {
+		t.Fatal("non-Pro weekly-only account gained priority")
+	}
 	if snapshotAvailable(&changed, at.Add(time.Second)) {
 		t.Fatal("plan change retained Pro eligibility")
 	}

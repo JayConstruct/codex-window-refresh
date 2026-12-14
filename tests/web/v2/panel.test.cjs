@@ -3723,6 +3723,15 @@ function editScheduling(ui, id, value) {
 }
 const submitScheduling = ui => ui.get('scheduling-form').onsubmit({preventDefault() {}});
 
+test('Pro preference defaults off and can be saved independently', async () => {
+  const ui = schedulingPanel(); await openScheduling(ui);
+  assert.equal(ui.get('routing-pro').checked, false);
+  ui.get('routing-pro').checked = true;
+  ui.get('scheduling-form').listeners.get('input')({target: ui.get('routing-pro')});
+  await submitScheduling(ui);
+  assert.equal(JSON.parse(mutations(ui)[0].body).config.prefer_pro, true);
+});
+
 test('standby thresholds validate, save independently and accept zero to disable', async () => {
   const ui = schedulingPanel(); await openScheduling(ui);
   assert.equal(ui.get('routing-standby').value, '10');

@@ -34,6 +34,7 @@ func (p *ThresholdPercent) UnmarshalJSON(raw []byte) error {
 
 type SchedulingConfig struct {
 	Enabled             bool                `json:"enabled"`
+	PreferPro           bool                `json:"prefer_pro"`
 	PreferReset         bool                `json:"prefer_reset"`
 	StandbyQueryPercent ThresholdPercent    `json:"standby_query_percent"`
 	EarlySwitchPercent  ThresholdPercent    `json:"early_switch_percent"`
