@@ -193,7 +193,7 @@ func markTrafficUnknown(ctx context.Context, tx *sql.Tx) error {
 func trafficText(s string) bool { return len(s) <= 256 && !strings.ContainsFunc(s, unicode.IsControl) }
 func trafficReason(s string) string {
 	switch s {
-	case "early_switch", "session_affinity", "parent_affinity", "project_preference", "quota_load", "failover", "pinned", "host_selected", "scheduler_busy", "account_unavailable", "available_pool":
+	case "key_binding", "key_unbound", "key_account_denied", "key_no_candidate", "early_switch", "session_affinity", "parent_affinity", "project_preference", "quota_load", "failover", "pinned", "host_selected", "scheduler_busy", "account_unavailable", "available_pool":
 		return s
 	}
 	return "unknown"

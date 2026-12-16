@@ -2,18 +2,18 @@
 
 CLIProxyAPI 的 Codex 账号额度查询与窗口唤醒插件，插件 ID 为 `codex-window-refresh`。当前主线为 **V2：C 原生接入层 + 独立 Go 后台 + SQLite**。
 
-当前后台与客户端安装包为 **v0.2.0-rc.46**，原生接入层为 **v0.2.0-rc.46**，数据库为 **schema 12**。本版支持仅返回周额度的 Pro 账号参与调度，并提供可选的 Pro 优先策略。升级后请重新查询一次额度，并在账号详情中查看识别结果。升级步骤见 [发布说明](docs/releases/v0.2.0-rc.46.md)。
+当前后台与客户端安装包为 **v0.2.0-rc.47**，原生接入层为 **v0.2.0-rc.47**，数据库为 **schema 12**。本版新增 API Key 绑定模式，可为每个 Key 限定可用账号。已有项目调度规则默认保留。升级步骤见 [发布说明](docs/releases/v0.2.0-rc.47.md)。
 
 ## 安装与更新
 
-服务端支持 Debian 12/13、Linux amd64/arm64。首次切换 V2 或从 rc.39 及更早版本升级时，执行：
+服务端支持 Debian 12/13、Linux amd64/arm64。首次切换 V2 或从 rc.46 及更早版本升级时，执行：
 
 ```sh
 curl -fSL https://raw.githubusercontent.com/JayConstruct/codex-window-refresh/main/scripts/install-v2.sh -o /tmp/cwr-v2-install.sh
-sudo bash /tmp/cwr-v2-install.sh --version v0.2.0-rc.46 --restart
+sudo bash /tmp/cwr-v2-install.sh --version v0.2.0-rc.47 --restart
 ```
 
-从 rc.45 或更早版本升级时，请使用 `--restart` 重启 CPA，加载支持 Pro 调度的原生接入层。完成后强制刷新网页。首次切换成功后会清除本插件的 V1 策略、状态、旧版本及临时恢复副本；后续更新保留 V2 数据。升级前应另存一致备份，schema 12 不能由旧后台直接打开，回退须恢复与旧后台匹配的数据库。
+从 rc.46 或更早版本升级时，请使用 `--restart` 重启 CPA，加载支持 API Key 绑定的原生接入层。完成后强制刷新网页。首次切换成功后会清除本插件的 V1 策略、状态、旧版本及临时恢复副本；后续更新保留 V2 数据。升级前应另存一致备份，schema 12 不能由旧后台直接打开，回退须恢复与旧后台匹配的数据库。
 
 完整参数、用户服务、离线安装与失败恢复见 [V2 安装指南](docs/user/install.md)。下载与 SHA-256 校验文件见 [Releases](https://github.com/JayConstruct/codex-window-refresh/releases)。
 
@@ -32,10 +32,11 @@ V1 用户继续使用 [V1 安装指南](docs/legacy/v1/install.md)；`scripts/in
 
 ## 当前 V2 行为
 
+- “账号调度”新增 [API Key 绑定](docs/user/account-scheduling.md#api-key-绑定)。每个 Key 可勾选多个账号，未绑定的 Key 会被拒绝。默认仍为“项目首选”。
 - Codex 调度台统一展示账号容量、耗尽窗口、后台任务及待办；用户请求、插件调用与分流分析按真实观测展示，缺失证据保留为未知。
 - 支持单账号、批量及可选自动额度查询；额度查询不发送模型请求。
 - 页面连接后默认自动读取后台状态；“同步 CPA”只核对宿主本地账号，不查询上游额度。关闭页面不终止后台任务。
-- 新安装的自动查询、自动唤醒、项目调度及重置卡查询/自动兑换默认关闭；升级保留用户已明确保存的规则。
+- 新安装的自动查询、自动唤醒、账号调度及重置卡查询/自动兑换默认关闭；升级保留用户已明确保存的规则。
 - 手动唤醒的预检与核实查询无随机延迟，不同账号可并发执行，同一账号独立防重。核对新鲜额度、账号和活动后发送指定模型；优先用响应额度与上游重置时间更新并核实窗口，缺失时补充只读查询，结果未知不自动重发。
 - 短句候选支持指定 Codex 或反重力账号及实际可用模型；生成会消耗模型额度，应用和保存由用户明确操作。反重力不参与 Codex 窗口唤醒。
 - 窗口时间依据上游证据；零使用率或未来 reset 时间不足以单独确认窗口未启动。

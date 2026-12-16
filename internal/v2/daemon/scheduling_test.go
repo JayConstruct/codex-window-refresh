@@ -159,7 +159,12 @@ func TestSchedulingAPIDefaultsOldClientsAndValidatesStickySettings(t *testing.T)
 	if err != nil || !settings.Config.SubagentAffinity || settings.Config.RebindOn != "quota" {
 		t.Fatal(settings, err)
 	}
-	for _, config := range []string{`null`, `[]`, `{"rebind_on":"invalid"}`, `{"subagent_affinity":"false"}`, `{"unknown_field":true}`} {
+	scope := strings.Repeat("a", 64)
+	for _, config := range []string{
+		`null`, `[]`, `{"rebind_on":"invalid"}`, `{"subagent_affinity":"false"}`, `{"unknown_field":true}`,
+		`{"routing_mode":"unknown"}`, `{"key_accounts":null}`, `{"key_accounts":{"sk-plaintext":["a"]}}`,
+		`{"key_accounts":{"` + scope + `":[]}}`, `{"key_accounts":{"` + scope + `":["a","a"]}}`, `{"key_accounts":{"` + scope + `":[" "]}}`,
+	} {
 		post(`{"revision":1,"config":`+config+`}`, 400)
 	}
 	post(`{"revision":1,"config":{"enabled":true,"subagent_affinity":false,"rebind_on":"any"}}`, 200)

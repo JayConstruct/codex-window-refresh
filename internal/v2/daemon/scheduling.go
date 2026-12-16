@@ -35,6 +35,9 @@ func (s *Service) publishRouting(ctx context.Context) {
 			err = publisher.PublishRouting(step, snapshot)
 		}
 		cancel()
+		if err == nil {
+			s.routingRevision.Store(snapshot.Revision)
+		}
 		s.routingError.Store(err != nil)
 		if !wait(ctx, 2*time.Second) {
 			return
@@ -260,7 +263,7 @@ func (s *Service) scheduling(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 503, "storage_unavailable")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"instance_id": s.instance, "revision": settings.Revision, "config": settings.Config, "observed_projects": projects, "routing_error": s.routingError.Load(), "reset_error": s.resetError.Load()})
+	writeJSON(w, 200, map[string]any{"instance_id": s.instance, "revision": settings.Revision, "config": settings.Config, "observed_projects": projects, "routing_revision": s.routingRevision.Load(), "routing_error": s.routingError.Load(), "reset_error": s.resetError.Load()})
 }
 func (s *Service) resetCards(w http.ResponseWriter, r *http.Request) {
 	cards, attempts, err := s.Store.ResetViews(r.Context())

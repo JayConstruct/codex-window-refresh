@@ -57,6 +57,7 @@ type Service struct {
 	wakeWorkerError    atomic.Bool
 	wakeSchedulerError atomic.Bool
 	routingError       atomic.Bool
+	routingRevision    atomic.Uint64
 	resetError         atomic.Bool
 	expanderError      atomic.Value
 	maintenanceError   atomic.Bool

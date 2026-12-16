@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,6 +72,8 @@ func TestSchedulingReadsOldSettingsAndPersistsExplicitStickyOptions(t *testing.T
 	raw, _ := json.Marshal(policy.DefaultScheduling())
 	var old map[string]any
 	json.Unmarshal(raw, &old)
+	delete(old, "routing_mode")
+	delete(old, "key_accounts")
 	delete(old, "subagent_affinity")
 	delete(old, "rebind_on")
 	delete(old, "early_switch_percent")
@@ -80,7 +83,7 @@ func TestSchedulingReadsOldSettingsAndPersistsExplicitStickyOptions(t *testing.T
 		t.Fatal(err)
 	}
 	settings, err := s.SchedulingSettings(ctx)
-	if err != nil || settings.Revision != 7 || settings.Config.EarlySwitchPercent != 5 || settings.Config.StandbyQueryPercent != 10 || !settings.Config.SubagentAffinity || settings.Config.RebindOn != "quota" {
+	if err != nil || settings.Config.RoutingMode != policy.RoutingProject || settings.Config.KeyAccounts == nil || settings.Revision != 7 || settings.Config.EarlySwitchPercent != 5 || settings.Config.StandbyQueryPercent != 10 || !settings.Config.SubagentAffinity || settings.Config.RebindOn != "quota" {
 		t.Fatal(settings, err)
 	}
 	settings.Config.EarlySwitchPercent = 0
@@ -372,5 +375,39 @@ func TestClientDirectoriesPersistButAreNotPublishedToTheScheduler(t *testing.T) 
 	}
 	if _, err = s.SaveScheduling(ctx, 0, config); !errors.Is(err, ErrSettingsConflict) {
 		t.Fatal("directory settings bypassed revision check", err)
+	}
+}
+
+func TestKeyRoutingSettingsKeepBothModesAndPublishOnlyActiveRules(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	scope := strings.Repeat("a", 64)
+	config := policy.DefaultScheduling()
+	config.Enabled = true
+	config.RoutingMode = policy.RoutingAPIKey
+	config.Projects = []policy.ProjectPreference{{Project: "work", Accounts: []string{"c"}}}
+	config.KeyAccounts[scope] = []string{"b", "a"}
+	if _, err := s.SaveScheduling(ctx, 0, config); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := s.RoutingSnapshot(ctx, time.Now())
+	if err != nil || len(snapshot.Config.Projects) != 0 || strings.Join(snapshot.Config.KeyAccounts[scope], ",") != "a,b" {
+		t.Fatal(snapshot.Config, err)
+	}
+	settings, err := s.SchedulingSettings(ctx)
+	if err != nil || len(settings.Config.Projects) != 1 || strings.Join(settings.Config.KeyAccounts[scope], ",") != "b,a" {
+		t.Fatal(settings, err)
+	}
+	settings.Config.RoutingMode = policy.RoutingProject
+	if _, err = s.SaveScheduling(ctx, settings.Revision, settings.Config); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = s.RoutingSnapshot(ctx, time.Now())
+	if err != nil || len(snapshot.Config.Projects) != 1 || len(snapshot.Config.KeyAccounts) != 0 {
+		t.Fatal(snapshot.Config, err)
+	}
+	settings, err = s.SchedulingSettings(ctx)
+	if err != nil || len(settings.Config.KeyAccounts[scope]) != 2 {
+		t.Fatal(settings, err)
 	}
 }

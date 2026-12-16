@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"sort"
 	"time"
 
 	"codex-window-refresh/internal/core"
@@ -90,6 +91,7 @@ type RoutingAccount struct {
 	CardExpiry          int64    `json:"card_expiry"`
 }
 type RoutingSnapshot struct {
+	Revision   uint64                  `json:"-"`
 	Config     policy.SchedulingConfig `json:"config"`
 	Accounts   []RoutingAccount        `json:"accounts"`
 	Blocked    []string                `json:"blocked"`
@@ -117,10 +119,19 @@ func (s *Store) RoutingSnapshot(ctx context.Context, at time.Time) (RoutingSnaps
 	if err != nil {
 		return RoutingSnapshot{}, err
 	}
-	result := RoutingSnapshot{Config: settings.Config, Accounts: []RoutingAccount{}, Identities: []RoutingIdentity{}}
+	result := RoutingSnapshot{Revision: settings.Revision, Config: settings.Config, Accounts: []RoutingAccount{}, Identities: []RoutingIdentity{}}
+	// readScheduling decoded a private copy. Keep inactive rules in storage
+	// and sort allowlists for binary search in the native selector.
+	if result.Config.RoutingMode == policy.RoutingAPIKey {
+		result.Config.Projects = []policy.ProjectPreference{}
+		for _, accounts := range result.Config.KeyAccounts {
+			sort.Strings(accounts)
+		}
+	} else {
+		result.Config.KeyAccounts = map[string][]string{}
+	}
 	// Client directory labels are management metadata. The bridge routes by the
 	// project header and does not need a copy of clients' filesystem paths.
-	result.Config.Projects = append([]policy.ProjectPreference{}, settings.Config.Projects...)
 	for i := range result.Config.Projects {
 		result.Config.Projects[i].Directories = nil
 		result.Config.Projects[i].Name = ""

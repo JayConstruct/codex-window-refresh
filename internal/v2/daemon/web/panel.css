@@ -443,6 +443,13 @@ body[data-page="history"] .sub-navigation button { min-height:40px; padding-bott
 .project-tools .button-primary { min-height:42px; }
 .project-state { min-height:76px; margin-bottom:18px; }
 .project-state>.planned-badge { margin-left:auto; }
+.routing-mode { display:flex; align-items:center; gap:10px; color:var(--text-primary); }
+.routing-mode select { width:auto; }
+#routing-key-search { width:100%; }
+#routing-key-editor { grid-row:1 / 3; margin-bottom:16px; min-width:0; overflow-wrap:anywhere; }
+#routing-key-accounts { max-height:140px; overflow:auto; }
+#routing-key-pane .reset-footer { margin-top:10px; flex-wrap:wrap; }
+#routing-key-pane .routing-project[data-selected="true"] { background:var(--primary-soft); }
 .project-workspace { display:grid; grid-template-columns:minmax(270px,.31fr) minmax(0,.69fr); gap:16px; align-items:start; }
 .project-list-pane { display:grid; gap:16px; min-width:0; }
 .project-list-pane .card-body { padding:0 12px 15px; }

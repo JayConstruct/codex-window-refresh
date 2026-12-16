@@ -1155,6 +1155,24 @@ try {
     await waitFor(() => evaluate(`Array.from(document.querySelectorAll('.rr-metadata .rr-pair')).some(row=>row.querySelector('dt')?.textContent==='最终账号'&&row.querySelector('dd')?.textContent==='codex-02')`), 'Completion did not restore the final execution account');
     assert.equal(posts.length, 0); assert.equal(patches.length, 0);
     assert.equal(exceptions.length, 0, JSON.stringify(exceptions)); assert.equal(pageErrors.length, 0, JSON.stringify(pageErrors));
+    await evaluate('document.querySelector("[data-page=scheduling]").click()');
+    await waitFor(() => evaluate('!document.getElementById("scheduling-fields").disabled && document.querySelectorAll("#routing-account-list input").length>=2'), 'Scheduling editor failed to load');
+    await evaluate(`document.getElementById('routing-mode').value='api_key';document.getElementById('routing-mode').dispatchEvent(new Event('input',{bubbles:true}))`);
+    await waitFor(() => evaluate(`document.querySelector('#routing-key-list button')?.textContent.includes('尚无请求的电脑')`), 'Configured Key missing from scheduling');
+    await evaluate(`document.getElementById('routing-enabled').click();document.querySelector('#routing-account-list input').click();document.querySelectorAll('#routing-account-list input')[1].click()`);
+    assert.equal(await evaluate(`document.querySelectorAll('#routing-key-accounts button').length`), 2);
+    assert.equal(await evaluate(`document.querySelector('[data-view=scheduling]').innerHTML.includes(${JSON.stringify(unusedCallerKey)})`), false);
+    for (const width of [1586, 390]) {
+      await cdp('Emulation.setDeviceMetricsOverride', {width, height: width === 390 ? 844 : 992, deviceScaleFactor: 1, mobile: width === 390});
+      assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'), true, 'API Key editor overflowed the page');
+      await screenshot('key-routing-' + width + '.png');
+    }
+    await evaluate(`document.getElementById('scheduling-save').click()`);
+    await waitFor(() => schedulingConfig.routing_mode === 'api_key', 'Key bindings were not saved');
+    assert.deepEqual(schedulingConfig.key_accounts, {[unusedCallerScope]: ['codex-01', 'codex-02']});
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body.includes(unusedCallerKey), false);
+    assert.equal(exceptions.length, 0, JSON.stringify(exceptions));
     console.log('Caller key Chromium checks passed: API Key account tab, exact request shortcuts, searchable picker with duplicate names and keyboard controls, masked keys, CPA shared names, edit/clear/conflict/deletion, list/detail/facets/matrix, text-only labels, desktop/mobile layout and no key-list writes or upstream tasks.');
     break checks;
   }

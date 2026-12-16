@@ -10,7 +10,7 @@
     query: ['自动化', '规则保存后，由后台持续执行'],
     wake: ['自动化', '规则保存后，由后台持续执行'],
     cards: ['自动化', '规则保存后，由后台持续执行'],
-    scheduling: ['项目调度', '为项目匹配首选账号，保持会话连续'],
+    scheduling: ['账号调度', '按项目选择首选账号，或限定每个 API Key 可用的账号'],
     models: ['自动化', '规则保存后，由后台持续执行'],
     history: ['运行记录', '用户请求、分流依据与上游执行'],
     diagnostics: ['设置与诊断', '连接、显示偏好与后台运行状态']
@@ -174,7 +174,7 @@
       if (namedOnly && !name) continue;
       const scope = callerDigest('cli-proxy-api:caller-scope:v1\0' + key.trim());
       if (entries.has(scope) && entries.get(scope).fingerprint !== fingerprint) ambiguous.add(scope);
-      entries.set(scope, {name, maskedKey: maskedAPIKey(key), fingerprint});
+      entries.set(scope, {scope, name, maskedKey: maskedAPIKey(key), fingerprint});
     }
     const scopes = [...entries.keys()].filter(scope => !ambiguous.has(scope));
     for (let start = 0; start < scopes.length; start += 64) {
@@ -711,6 +711,7 @@
   let schedulingRead = 0, schedulingPending = null, schedulingError = '', schedulingNotice = '';
   let routingProjects = [], routingProjectSerial = 0, routingSelectedProject = null, routingProjectText = '', routingEditSequence = 0, routingImportSequence = 0;
   let routingObserved = [], routingObservedPage = 1;
+  let routingKeyAccounts = new Map(), routingSelectedScope = '', routingKeyPage = 1;
   let routingAccounts = null, routingAccountsLoading = false, routingAccountsBlocking = false, routingAccountsSequence = 0, routingAccountsCursor = '', routingAccountsPrevious = [], routingAccountsError = '', routingAccountTimer;
   const routingKnownAccounts = new Map(), routingInvalidFields = new Set();
   let resetData = null, resetRendered = '', resetRead = 0, resetTab = 'cards', resetPage = 1;
@@ -764,6 +765,7 @@
     return identity ? {name: identity.name, maskedKey: identity.maskedKey} : null;
   }
   function renderCallerKeys() {
+    if (routingByKey()) renderRoutingAccounts();
     const root = $('caller-keys-list');
     if (!root) return;
     const entries = Object.entries(callerKeys), search = $('caller-keys-search').value.trim().toLocaleLowerCase();
@@ -805,7 +807,7 @@
     renderCallerKeys();
   }
   async function refreshCallerNames(force = false) {
-    if (!connected || (!recordsPanel && activePage !== 'keys')) return false;
+    if (!connected || (!recordsPanel && activePage !== 'keys' && activePage !== 'scheduling')) return false;
     const signature = JSON.stringify([views.instance, readCallerNames(context, base)]);
     if (!force && signature === callerNamesSignature) return !callerKeysLoading;
     if (!force && callerNamesSignature && JSON.parse(callerNamesSignature)[0] === views.instance && Object.keys(callerKeys).length) {
@@ -3140,24 +3142,95 @@
   $('routing-observed-search').oninput = () => { routingObservedPage = 1; renderObservedProjects(); };
   $('routing-observed-previous').onclick = () => { if (routingObservedPage > 1) { routingObservedPage--; renderObservedProjects(); } };
   $('routing-observed-next').onclick = () => { routingObservedPage++; renderObservedProjects(); };
+  const routingByKey = () => $('routing-mode').value === 'api_key';
+  function setKeyAccount(scope, id, checked) {
+    if (!routingEditable() || !routingByKey() || callerKeysLoading || callerKeysError || scope !== routingSelectedScope) return;
+    const ids = new Set(routingKeyAccounts.get(scope));
+    if (checked) ids.add(id); else ids.delete(id);
+    if (ids.size) routingKeyAccounts.set(scope, [...ids]); else routingKeyAccounts.delete(scope);
+    routingEditSequence++; schedulingDirty = true; schedulingError = ''; schedulingNotice = '';
+    clearSchedulingValidation(); renderScheduling();
+  }
+  function renderRoutingKeys() {
+    const ready = connected && !callerKeysLoading && !callerKeysError && callerNamesSignature && schedulingSaved?.instance_id === views.instance;
+    const keys = new Map();
+    let unbound = 0;
+    if (ready) {
+      for (const {scope, name, maskedKey} of Object.values(callerKeys)) {
+        keys.set(scope, {label: (name ? name + ' · ' : '') + maskedKey, active: true});
+        if (!routingKeyAccounts.has(scope)) unbound++;
+      }
+      for (const scope of routingKeyAccounts.keys()) {
+        if (!keys.has(scope)) keys.set(scope, {label: '清单中已缺失', active: false});
+      }
+    }
+    const search = $('routing-key-search').value.trim().toLowerCase();
+    const matches = [...keys].filter(([scope, key]) => !search || key.label.toLowerCase().includes(search) || scope.slice(0, 8).includes(search));
+    const pages = Math.max(1, Math.ceil(matches.length / 10));
+    if (ready) routingKeyPage = Math.min(routingKeyPage, pages);
+    const page = matches.slice((routingKeyPage - 1) * 10, routingKeyPage * 10);
+    if (ready && !page.some(([scope]) => scope === routingSelectedScope)) routingSelectedScope = page[0]?.[0] || '';
+    const selected = keys.get(routingSelectedScope);
+    $('routing-key-refresh').disabled = !connected || callerKeysLoading;
+    $('routing-key-prev').disabled = !ready || routingKeyPage <= 1;
+    $('routing-key-next').disabled = !ready || routingKeyPage >= pages;
+    setText('routing-key-page', ready ? routingKeyPage + ' / ' + pages : '');
+    const total = Object.keys(callerKeys).length;
+    const summary = '共 ' + total + ' 个 Key' + (unbound ? ' · ' + unbound + ' 个未绑定，启用后将被拒绝' : total ? ' · 全部已绑定' : '');
+    setText('routing-key-summary', !connected ? '连接后读取 Key 清单' : callerKeysError || (ready ? summary : '正在读取 Key 清单…'));
+    const rows = page.map(([scope, key]) => {
+      const count = routingKeyAccounts.get(scope)?.length || 0;
+      const row = element('article', 'routing-project'), select = element('button', 'routing-project-select');
+      row.dataset.renderKey = 'key:' + scope; row.dataset.selected = String(scope === routingSelectedScope);
+      select.type = 'button'; select.setAttribute('aria-pressed', row.dataset.selected);
+      select.append(element('strong', '', key.label), element('small', 'muted', '#' + scope.slice(0, 8) + ' · ' + (count ? count + ' 个绑定账号' : '未绑定')));
+      select.onclick = () => { routingSelectedScope = scope; renderRoutingAccounts(); };
+      row.append(select); return row;
+    });
+    updateChildren($('routing-key-list'), rows.length || !ready ? rows : [element('p', 'empty-state', search ? '没有匹配的 Key' : 'CPA 尚未配置 API Key')]);
+    setText('routing-key-name', selected ? selected.label + ' · #' + routingSelectedScope.slice(0, 8) : '请选择 API Key');
+    const accounts = selected ? routingKeyAccounts.get(routingSelectedScope) || [] : [];
+    const scope = routingSelectedScope;
+    const chips = accounts.map(id => {
+      const chip = element('button', 'routing-account-chip'); chip.type = 'button';
+      chip.append(element('span', '', displayAccount(id)), element('span', '', '×'));
+      chip.setAttribute('aria-label', '解除绑定 ' + displayAccount(id));
+      chip.onclick = () => setKeyAccount(scope, id, false);
+      return chip;
+    });
+    updateChildren($('routing-key-accounts'), chips.length || !selected ? chips : [element('span', 'field-help', '未绑定账号，此 Key 的请求将被拒绝。')]);
+    return selected && {scope, accounts, active: selected.active};
+  }
+  $('routing-key-refresh').onclick = () => refreshCallerNames(true);
+  $('routing-key-search').oninput = () => { routingKeyPage = 1; renderRoutingAccounts(); };
+  $('routing-key-prev').onclick = () => { if (routingKeyPage > 1) routingKeyPage--; renderRoutingAccounts(); };
+  $('routing-key-next').onclick = () => { routingKeyPage++; renderRoutingAccounts(); };
   function renderRoutingAccounts() {
+    const byKey = routingByKey(), binding = byKey && renderRoutingKeys();
     const project = routingProjects.find(row => row.key === routingSelectedProject), current = connected && routingAccounts?.instance_id === views.instance;
-    setText('routing-account-title', project ? '为“' + (project.name || project.project || '未命名项目') + '”选择账号' : '选择项目后匹配账号');
+    const target = byKey ? binding : project;
+    setText('routing-account-title', byKey ? '选择绑定账号' : project ? '为“' + (project.name || project.project || '未命名项目') + '”选择账号' : '选择项目后匹配账号');
     $('routing-accounts-refresh').disabled = !connected || routingAccountsLoading;
     $('routing-account-previous').disabled = !current || routingAccountsBlocking || !routingAccountsPrevious.length;
     $('routing-account-next').disabled = !current || routingAccountsBlocking || !routingAccounts.next_after;
-    const info = !connected ? '网页未连接，账号清单待核实。' : routingAccountsError || (routingAccountsBlocking ? '正在读取 CPA 已同步的账号清单…' : current ? '仅查看已有额度观测，不查询上游。加入后先保存设置；同一账号可被多个项目首选。' : '正在等待当前后台的账号清单。');
+    let info = '仅查看已有额度观测，不查询上游。加入后先保存设置；同一账号可被多个项目首选。';
+    if (!connected) info = '网页未连接，账号清单待核实。';
+    else if (routingAccountsError) info = routingAccountsError;
+    else if (routingAccountsBlocking) info = '正在读取 CPA 已同步的账号清单…';
+    else if (!current) info = '正在等待当前后台的账号清单。';
+    else if (byKey) info = binding && !binding.active ? '此 Key 已不在 CPA 清单中，可移除已有绑定。' : '可多选，同一账号可绑定多个 Key。取消最后一个账号即解除绑定。';
     setText('routing-accounts-message', info);
     const accounts = current ? routingAccounts.accounts : [];
     setText('routing-account-page', current ? '共 ' + (routingAccounts.filter_total ?? routingAccounts.total ?? accounts.length) + ' 个账号 · 当前 ' + ((routingAccounts.offset || 0) + (accounts.length ? 1 : 0)) + '–' + ((routingAccounts.offset || 0) + accounts.length) : '尚未读取');
     const rows = accounts.map(account => {
-      const chosen = project?.accounts.includes(account.id), node = element('article', 'routing-account');
+      const chosen = target?.accounts.includes(account.id), node = element('article', 'routing-account');
       node.dataset.renderKey = 'account:' + account.id; node.dataset.selected = String(!!chosen);
       const checkbox = element('input', 'routing-account-checkbox'); checkbox.type = 'checkbox'; checkbox.checked = !!chosen;
-      checkbox.disabled = !project || !routingEditable() || routingAccountsBlocking || !chosen && account.status !== 'available';
-      checkbox.setAttribute('aria-label', (chosen ? '移除首选账号 ' : '选择首选账号 ') + account.id);
+      checkbox.disabled = !target || !routingEditable() || routingAccountsBlocking || !chosen && (account.status !== 'available' || byKey && !binding.active);
+      checkbox.setAttribute('aria-label', (byKey ? chosen ? '解除绑定 ' : '绑定账号 ' : chosen ? '移除首选账号 ' : '选择首选账号 ') + account.id);
       checkbox.onchange = function () {
-        if (!project || !routingEditable() || routingAccounts?.instance_id !== views.instance || !chosen && account.status !== 'available') return;
+        if (this.disabled || !target || !routingEditable() || routingAccounts?.instance_id !== views.instance) return;
+        if (byKey) return setKeyAccount(binding.scope, account.id, this.checked);
         project.accounts = this.checked ? [...new Set([...project.accounts, account.id])] : project.accounts.filter(id => id !== account.id);
         routingProjectChanged();
       };
@@ -3260,7 +3333,18 @@
     $('reset-next').disabled = !connected || !resetData || resetPage * 10 >= resetRecords().length;
     $('cards-auto').disabled = !current || schedulingBusy || schedulingLoading || !$('cards-enabled').checked;
     const saved = current ? schedulingSaved.config : null;
-    setText('routing-status', saved ? saved.enabled ? '已保存：已开启' : '已保存：未开启' : '尚未读取');
+    const byKey = routingByKey();
+    for (const id of ['routing-project-tools', 'routing-project-pane', 'routing-project-editor', 'routing-text-editor']) $(id).hidden = byKey;
+    $('routing-key-pane').hidden = $('routing-key-editor').hidden = !byKey;
+    setText('routing-matcher-title', byKey ? 'API Key 与账号绑定' : '项目与账号匹配');
+    setText('routing-mode-help', byKey ? '启用后仅使用绑定账号，未绑定的 Key 将被拒绝。' : '可先保存项目匹配，启用后用于新会话');
+    setText('routing-account-note', byKey ? '绑定账号全部不可用时拒绝请求，不使用其他账号。' : '首选账号是软偏好；不可用时可回退其他可用账号。项目匹配不会改变已有会话绑定。');
+    const savedMode = saved?.routing_mode === 'api_key' ? 'API Key 绑定' : '项目首选';
+    let routingStatus = !saved ? '尚未读取' : !saved.enabled ? '已保存：未开启' : '已保存：' + savedMode;
+    if (saved && schedulingSaved.routing_error) routingStatus = '同步失败，请检查接入层版本与连接';
+    else if (saved && schedulingSaved.routing_revision !== undefined && schedulingSaved.routing_revision !== schedulingSaved.revision) routingStatus = '已保存，等待同步';
+    else if (saved?.enabled && schedulingSaved.routing_revision === schedulingSaved.revision) routingStatus = '已同步：' + savedMode;
+    setText('routing-status', routingStatus);
     setText('cards-status', !saved ? '尚未读取' : saved.cards.enabled ? saved.cards.auto_consume ? '已保存：自动使用' : '已保存：按需补全' : '已保存：手动 / 已有观测');
     setText('cards-dependency', !$('cards-enabled').checked && $('cards-auto').checked ? '已保存的自动使用当前不会运行。先开启按需补全详情；保持补全关闭并保存会同时关闭自动使用。' : '先开启按需补全详情，才能自动使用；关闭补全会同时关闭自动使用。');
     const text = !connected ? (schedulingDirty ? '已断开连接，草稿保留。重新连接后再保存。' : '连接后读取设置，关闭页面不停止后台。')
@@ -3278,7 +3362,7 @@
     $('scheduling-validation').hidden = true;
     for (const id of routingInvalidFields) $(id)?.removeAttribute('aria-invalid');
     routingInvalidFields.clear();
-    for (const id of [...Object.values(schedulingNumbers), ...Object.values(cardNumbers), 'routing-projects']) $(id).removeAttribute('aria-invalid');
+    for (const id of [...Object.values(schedulingNumbers), ...Object.values(cardNumbers), 'routing-projects', 'routing-mode']) $(id).removeAttribute('aria-invalid');
   }
   function schedulingInvalid(id, text) {
     if (id.startsWith('cards-') && activePage !== 'cards') navigate('cards', false);
@@ -3290,11 +3374,14 @@
     throw new Error(text);
   }
   function routingProjectInvalid(row, field, text) {
+    if (routingByKey()) schedulingInvalid('routing-mode', '项目草稿尚未完成，请切回“项目首选”检查。' + text);
     routingSelectedProject = row.key; renderRoutingProjects(); renderRoutingAccounts();
     schedulingInvalid(field === 'accounts' ? 'routing-account-title' : 'routing-project-' + field + '-' + row.key, text);
   }
   function schedulingDraft() {
     const c = JSON.parse(JSON.stringify(schedulingSaved.config));
+    c.routing_mode = routingByKey() ? 'api_key' : 'project';
+    c.key_accounts = Object.fromEntries(routingKeyAccounts);
     c.enabled = $('routing-enabled').checked; c.prefer_pro = $('routing-pro').checked; c.prefer_reset = $('routing-reset').checked;
     c.subagent_affinity = $('routing-subagent').checked; c.rebind_on = $('routing-rebind').value;
     const number = (id, title, min, max) => {
@@ -3336,10 +3423,12 @@
       projects.add(project); return {project, accounts: [...accounts], ...(name ? {name} : {}), ...(row.directories.length ? {directories: [...row.directories]} : {})};
     });
     if (c.projects.length > 128) schedulingInvalid('routing-projects', '最多填写 128 个项目。');
-    if (new TextEncoder().encode(JSON.stringify({revision: schedulingSaved.revision, config: c})).length > 256 * 1024) schedulingInvalid('routing-projects', '调度设置超过 256 KB，请减少项目目录或账号条目。');
+    if (new TextEncoder().encode(JSON.stringify({revision: schedulingSaved.revision, config: c})).length > 256 * 1024) schedulingInvalid('routing-mode', '调度设置超过 256 KB，请减少项目目录或账号绑定条目。');
     return c;
   }
   function fillScheduling(c) {
+    $('routing-mode').value = c.routing_mode || 'project';
+    routingKeyAccounts = new Map(Object.entries(c.key_accounts || {}));
     $('routing-enabled').checked = c.enabled; $('routing-pro').checked = !!c.prefer_pro; $('routing-reset').checked = c.prefer_reset;
     $('routing-subagent').checked = c.subagent_affinity !== false; $('routing-rebind').value = c.rebind_on || 'quota';
     for (const [key, id] of Object.entries(schedulingNumbers)) $(id).value = c[key];
@@ -3362,6 +3451,7 @@
     return JSON.stringify([
       ...[...Object.values(schedulingNumbers), ...Object.values(cardNumbers), 'routing-projects', 'routing-rebind'].map(id => $(id).value),
       ...['routing-enabled', 'routing-pro', 'routing-reset', 'routing-subagent', 'cards-enabled', 'cards-auto'].map(id => $(id).checked),
+      $('routing-mode').value, [...routingKeyAccounts],
       routingProjects.map(row => [row.project, row.name || '', row.accounts, row.directories])
     ]);
   }
@@ -3488,7 +3578,7 @@
     updateChildren(list, rows.length ? rows : [element('p', 'field-help', empty)]);
   }
   $('scheduling-form').addEventListener('input', event => {
-    if (event.target?.id?.startsWith('reset-') || event.target?.classList.contains('routing-account-checkbox') || ['routing-observed-search', 'routing-account-search', 'routing-account-status', 'routing-project-search'].includes(event.target?.id)) return;
+    if (event.target?.id?.startsWith('reset-') || event.target?.classList.contains('routing-account-checkbox') || ['routing-key-search', 'routing-observed-search', 'routing-account-search', 'routing-account-status', 'routing-project-search'].includes(event.target?.id)) return;
     readRoutingProjectText(); routingEditSequence++;
     schedulingDirty = true; schedulingError = ''; schedulingNotice = ''; clearSchedulingValidation(); renderScheduling();
   });
@@ -3510,7 +3600,7 @@
       if (views.instance !== basis.instance_id || data.instance_id && data.instance_id !== basis.instance_id || !Number.isSafeInteger(data.revision) || data.revision < basis.revision || !schedulingConfigEqual(data.config, config)) throw Object.assign(new Error('invalid_response'), {code: 'invalid_response'});
       schedulingSaved = {...basis, revision: data.revision, config: data.config}; fillScheduling(data.config);
       schedulingDirty = false; schedulingConflict = false; schedulingNeedsVerification = false; schedulingPending = null;
-      schedulingNotice = '全部设置已保存。关闭页面后后台继续执行。'; notice('调度与重置卡设置已保存并应用。');
+      schedulingNotice = '全部设置已保存。关闭页面后后台继续执行。'; notice('设置已保存，调度规则将在后台同步到 CPA。');
     } catch (error) {
       if (current !== generation) return;
       if (error.status === 409) schedulingConflict = true;
@@ -3554,7 +3644,7 @@
     document.title = 'Codex 调度台 · ' + pages[name][0];
     if (name !== 'history') recordsPanel?.show('tasks');
     if (connected) { renderTasks(); renderDiagnostics(); }
-    if (name === 'scheduling' && connected) { void loadScheduling().catch(report); void loadResetCards().catch(report); void loadRoutingAccounts().catch(report); }
+    if (name === 'scheduling' && connected) { void refreshCallerNames(); void loadScheduling().catch(report); void loadResetCards().catch(report); void loadRoutingAccounts().catch(report); }
     if (name === 'cards' && connected) { void loadScheduling().catch(report); void loadResetCards().catch(report); }
     if (name === 'query' && loadSettings && connected && settingsSupported() && (!savedSettings || savedSettings.instance_id !== views.instance)) void reloadSettings();
     if (name === 'models' && loadSettings && connected) { ensureGenerationAccounts(); void reloadModelSettings(); void pollGeneration(); }

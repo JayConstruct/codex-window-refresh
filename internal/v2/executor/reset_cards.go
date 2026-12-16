@@ -249,7 +249,17 @@ func (c *CPA) ConsumeResetCredit(ctx context.Context, a store.Account, creditID,
 }
 
 func (c *CPA) PublishRouting(ctx context.Context, snapshot store.RoutingSnapshot) error {
-	return c.Host.Call(ctx, "bridge.scheduler.replace", snapshot, nil)
+	var applied struct {
+		RoutingMode string `json:"routing_mode"`
+	}
+	if err := c.Host.Call(ctx, "bridge.scheduler.replace", snapshot, &applied); err != nil {
+		return err
+	}
+	// Older bridges ignore new settings. Surface that mismatch to the panel.
+	if snapshot.Config.Enabled && snapshot.Config.RoutingMode == policy.RoutingAPIKey && applied.RoutingMode != policy.RoutingAPIKey {
+		return errors.New("key_routing_unsupported")
+	}
+	return nil
 }
 
 // Quota exhaustion may set CPA's unavailable flag. Reading/redeeming a reset

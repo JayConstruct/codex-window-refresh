@@ -122,6 +122,98 @@ class NativeBridge(unittest.TestCase):
                 'Options': {'Headers': {'X-Cwr-Project': [project]},
                             'Metadata': {'canonical_session_id': session, 'caller_scope': scope,'parent_session_id':parent,'selection_id':os.urandom(16).hex()}}}
 
+    def test_key_routing_from_management_through_daemon(self):
+        self.start_daemon()
+        scope = hashlib.sha256(b'cli-proxy-api:caller-scope:v1\0fixture-client').hexdigest()
+        status, settings = self.management('scheduling')
+        self.assertEqual(status, 200)
+        self.assertEqual(settings['config']['routing_mode'], 'project')
+        settings['config'].update(enabled=True, routing_mode='api_key', key_accounts={scope:['b','a']},
+                                  projects=[{'project':'work','accounts':['a']}])
+        status, saved = self.management('scheduling', 'POST', {'revision': settings['revision'], 'config':settings['config']})
+        self.assertEqual(status, 200, saved)
+        deadline = time.monotonic()+6
+        while time.monotonic()<deadline:
+            decision = self.sticky_pick('unknown',scope='f'*64)[1]
+            if decision.get('RejectCode') == 'key_unbound':
+                break
+            time.sleep(.05)
+        self.assertEqual(decision.get('RejectCode'), 'key_unbound')
+        for account in ['a', 'b']:
+            choice = self.sticky_pick(account, scope=scope, candidates=[{'ID':account,'Provider':'codex'}])[1]
+            self.assertEqual(choice.get('AuthID'), account)
+        published = self.management('scheduling')[1]
+        self.assertFalse(published['routing_error'])
+        self.assertEqual(published['routing_revision'], saved['revision'])
+        self.stop_daemon()
+        self.start_daemon()
+        self.assertEqual(self.management('scheduling')[1]['config'], settings['config'])
+        self.assertEqual(self.models, 0)
+
+    def test_key_routing_limits_sessions_replay_pins_and_standby(self):
+        scope, other = 'a' * 64, 'b' * 64
+        snapshot = self.routing_snapshot([{'project': 'work', 'accounts': ['a']}], cap=32)
+        self.sticky_snapshot(snapshot)
+        request, decision = self.sticky_pick('parent', scope=scope, project='work')
+        self.assertEqual(decision['AuthID'], 'a')
+        config = snapshot['config']
+        config.update(routing_mode='api_key', key_accounts={scope: ['b'], other: ['a', 'b']},
+                      early_switch_percent=5, standby_query_percent=10)
+        for identity, remaining in zip(snapshot['identities'], (80, 3)):
+            identity.update(five_hour_remaining=remaining, five_hour_valid_until=int(time.time())+300)
+        self.sticky_snapshot(snapshot)
+        pick = lambda req: self.call('scheduler.pick', req)['result']
+        self.assertEqual(pick(request)['AuthID'], 'b')  # Same selection ID after mode change.
+        self.assertEqual(self.sticky_pick('child', parent='parent', scope=scope, project='work')[1]['AuthID'], 'b')
+        self.assertEqual(self.sticky_pick('parent', scope=other, project='work')[1]['AuthID'], 'a')
+        self.assertEqual(self.sticky_pick('solo', scope=other, candidates=[{'ID':'b','Provider':'codex'}])[1]['AuthID'], 'b')
+        pin = self.routing_request(scope=scope)
+        pin['Options']['Metadata']['pinned_auth_id'] = 'a'
+        self.assertEqual(pick(pin)['RejectCode'], 'key_account_denied')
+        self.assertEqual(self.sticky_pick('none', scope=scope, candidates=[{'ID':'a','Provider':'codex'}])[1]['RejectCode'], 'key_no_candidate')
+        for missing in ('', 'c' * 64):
+            denied = self.sticky_pick('parent', scope=missing, headers={'CallerScope':[scope]})[1]
+            self.assertTrue(denied['Handled'] and denied['Reject'])
+            self.assertEqual(denied['RejectCode'], 'key_unbound')
+        dedicated = self.routing_request(scope='')
+        dedicated['CallerScope'] = scope
+        self.assertEqual(pick(dedicated)['AuthID'], 'b')
+        mixed = self.routing_request(scope=scope)
+        mixed['Candidates'].insert(0, {'ID':'b','Provider':'other'})
+        self.assertEqual(pick(mixed)['AuthID'], 'b')
+        mixed['Candidates'].pop()
+        self.assertEqual(pick(mixed)['RejectCode'], 'key_no_candidate')
+        mixed['Candidates'].pop()
+        self.assertEqual(pick(mixed), {})
+        config['key_accounts'][scope] = ['a']
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(pick(request)['AuthID'], 'a')
+        snapshot['exhausted'] = ['a']
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(pick(request)['RejectCode'], 'key_no_candidate')
+        config['key_accounts'] = {}
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(pick(request)['RejectCode'], 'key_unbound')
+        config['enabled'] = False
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(pick(request), {})
+
+    def test_key_routing_rejects_invalid_snapshots_and_keeps_last_rules(self):
+        scope = '1'*64
+        instance = self.rpc('bridge.hello')['result']['bridge_instance_id']
+        snapshot = self.routing_snapshot(cap=1)
+        config = snapshot['config']
+        config.update(routing_mode='api_key', key_accounts={scope:['b']})
+        replace = lambda: self.rpc('bridge.scheduler.replace', snapshot, instance)
+        self.assertEqual(replace()['result']['routing_mode'], 'api_key')
+        for bindings in (None, {'bad':['a']}, {scope:[]}, {scope:['b','a']}, {scope:['a','a']}):
+            config['key_accounts'] = bindings
+            self.assertFalse(replace()['ok'])
+        config.update(routing_mode='unknown', key_accounts={})
+        self.assertFalse(replace()['ok'])
+        self.assertEqual(self.sticky_pick('one', scope=scope)[1]['AuthID'], 'b')
+        self.assertEqual(self.sticky_pick('two', scope=scope)[1]['RejectCode'], 'scheduler_busy')
+
     def test_scheduler_project_preference_cap_and_completion(self):
         instance = self.rpc('bridge.hello')['result']['bridge_instance_id']
         self.assertEqual(self.call('scheduler.pick', self.routing_request())['result'], {})

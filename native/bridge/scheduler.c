@@ -112,11 +112,20 @@ static int contains_sorted(J *list,const char *id) {
     }
     return 0;
 }
+static int key_mode(J *config) {
+    const char *mode=text(get(config,"routing_mode"));
+    return mode&&!strcmp(mode,"api_key");
+}
+static J *key_accounts(J *config,const char *scope) {
+    return scope?get(get(config,"key_accounts"),scope):NULL;
+}
 static J *identity(const char *id) {
     J *list=get(snapshot,"identities");int index=object_index(list,id);
     return index<0?NULL:json_object_array_get_idx(list,(size_t)index);
 }
 static int invalid_binding(Affinity *binding) {
+    J *config=get(snapshot,"config");
+    if(key_mode(config)&&!contains_sorted(key_accounts(config,binding->key.scope),binding->account))return 1;
     if(deadline<=monotonic())return 0;
     J *current=identity(binding->account);
     const char *digest=text(get(current,"binding")),*status=text(get(current,"status"));
@@ -168,6 +177,21 @@ static int sorted_strings(J *list) {
     }
     return 1;
 }
+static int valid_key_settings(J *config) {
+    const char *mode=text(get(config,"routing_mode"));
+    if(get(config,"routing_mode")&&(!mode||(strcmp(mode,"project")&&strcmp(mode,"api_key"))))return 0;
+    J *bindings=get(config,"key_accounts");
+    if(!bindings)return !key_mode(config);
+    if(json_object_get_type(bindings)!=4||json_object_object_length(bindings)>10000)return 0;
+    struct json_object_iterator it=json_object_iter_begin(bindings),end=json_object_iter_end(bindings);
+    while(!json_object_iter_equal(&it,&end)) {
+        const char *scope=json_object_iter_peek_name(&it);
+        J *ids=json_object_iter_peek_value(&it);
+        if(strlen(scope)!=64||strspn(scope,"0123456789abcdef")!=64||!length(ids)||!sorted_strings(ids))return 0;
+        json_object_iter_next(&it);
+    }
+    return 1;
+}
 void cwr_scheduler_clear(void) {
     pthread_mutex_lock(&lock);json_object_put(snapshot);snapshot=NULL;deadline=0;
     memset(sessions,0,sizeof(sessions));memset(active,0,sizeof(active));memset(pending,0,sizeof(pending));
@@ -181,6 +205,7 @@ J *cwr_scheduler_replace(J *input) {
     int cap=json_object_get_int(get(config,"max_inflight")),ttl=json_object_get_int(get(config,"session_ttl_seconds"));
     const char *rebind=text(get(config,"rebind_on"));
     if(!config||json_object_get_type(config)!=4||!sorted_objects(accounts,0)||!sorted_objects(identities,1)||!sorted_strings(get(input,"blocked"))||!sorted_strings(get(input,"exhausted"))||!projects||json_object_get_type(projects)!=5||length(projects)>128||cap<1||cap>128||ttl<1||ttl>86400||(rebind&&strcmp(rebind,"quota")&&strcmp(rebind,"any")))return NULL;
+    if(!valid_key_settings(config))return NULL;
     J *early=get(config,"early_switch_percent"),*standby=get(config,"standby_query_percent");
     if(early || standby) {
         if(json_object_get_type(early)!=3 || json_object_get_type(standby)!=3 ||
@@ -200,7 +225,9 @@ J *cwr_scheduler_replace(J *input) {
     time_t now=monotonic();
     for(unsigned i=0;i<SLOTS;i++)if(sessions[i].expires>now&&sessions[i].account[0]&&invalid_binding(&sessions[i]))detach(&sessions[i],now,0);
     advance_preparations(now,time(NULL));
-    pthread_mutex_unlock(&lock);return reply(json_object_new_object());
+    J *applied=json_object_new_object();
+    if(key_mode(config))json_object_object_add(applied,"routing_mode",json_object_new_string("api_key"));
+    pthread_mutex_unlock(&lock);return reply(applied);
 }
 
 /* Keep per-selection ownership through retries without retaining headers or
@@ -403,6 +430,10 @@ static J *current_identity(J *saved) {
 static void advance_preparation(Preparation *plan,time_t now,time_t wall) {
     J *config=get(snapshot,"config");
     int threshold=json_object_get_int(get(config,"early_switch_percent"));
+    J *allowed=key_accounts(config,plan->scope);
+    if(key_mode(config)&&!contains_sorted(allowed,text(get(plan->source,"id")))) {
+        clear_preparation(plan);return;
+    }
     J *source=current_identity(plan->source);
     double remaining=five_hour_remaining(source,wall);
     if(!json_object_get_int(get(config,"enabled")) || !threshold || remaining<=0 ||
@@ -413,7 +444,7 @@ static void advance_preparation(Preparation *plan,time_t now,time_t wall) {
     int waiting=0;
     for(size_t i=0;i<plan->count;i++) {
         J *state=current_identity(plan->candidates[i].identity);
-        if(!state)continue;
+        if(!state||(key_mode(config)&&!contains_sorted(allowed,text(get(state,"id")))))continue;
         double spare=spare_remaining(state,wall);
         if(spare>threshold){clear_preparation(plan);return;}
         if(json_object_get_int(get(state,"standby_pending")))return;
@@ -521,20 +552,37 @@ J *cwr_scheduler_pick(J *request) {
     J *result=json_object_new_object();pthread_mutex_lock(&lock);time_t now=monotonic(),wall=time(NULL);
     SessionKey key={0};char parent[LABEL]={0};
     const char *decision_reason=NULL,*selection=NULL,*scope=NULL,*project=NULL,*model=NULL;
-    J *preference=NULL;unsigned chosen_load=0;
+    J *preference=NULL,*filtered=NULL;unsigned chosen_load=0;
     J *config=get(snapshot,"config");int enabled=json_object_get_int(get(config,"enabled"));
     J *candidates=either(request,"Candidates","candidates"),*options=either(request,"Options","options");
     J *metadata=either(options,"Metadata","metadata"),*headers=either(options,"Headers","headers");
-    if(!candidates||json_object_get_type(candidates)!=5||!length(candidates)||length(candidates)>MAX_ACCOUNTS)goto done;
+    int restricted=enabled&&key_mode(config);
     if(text(get(metadata,"source"))&&!strcmp(text(get(metadata,"source")),"plugin_host_model_callback"))goto done;
     if(json_object_get_type(get(metadata,"generate"))==1&&!json_object_get_int(get(metadata,"generate")))goto done;
-    for(size_t i=0;i<length(candidates);i++) {
-        const char *provider=text(either(json_object_array_get_idx(candidates,i),"Provider","provider"));
-        if(!provider||strcmp(provider,"codex"))goto done;
-        if(!text(either(json_object_array_get_idx(candidates,i),"ID","id"))){if(enabled)reject(result,"scheduler_unavailable");goto done;}
+    if(!length(candidates)||length(candidates)>MAX_ACCOUNTS) {
+        if(restricted)reject(result,"scheduler_unavailable");
+        goto done;
     }
+    size_t codex=0;
+    for(size_t i=0;i<length(candidates);i++) {
+        J *candidate=json_object_array_get_idx(candidates,i);
+        const char *provider=text(either(candidate,"Provider","provider"));
+        if(!provider||strcmp(provider,"codex")) {
+            if(!restricted)goto done;
+            if(!provider){reject(result,"scheduler_unavailable");goto done;}
+            continue;
+        }
+        codex++;
+        if(!text(either(candidate,"ID","id"))){if(enabled)reject(result,"scheduler_unavailable");goto done;}
+    }
+    if(!codex)goto done;
     scope=text(get(metadata,"caller_scope"));project=header(headers,"X-CWR-Project");
-    observe_project(scope,project,header(headers,"X-CWR-Project-Name"),now);
+    if(restricted) {
+        const char *explicit_scope=text(either(request,"CallerScope","caller_scope"));
+        if(explicit_scope&&scope&&strcmp(explicit_scope,scope)){reject(result,"key_unbound");goto done;}
+        if(explicit_scope)scope=explicit_scope;
+    }
+    if(codex==length(candidates))observe_project(scope,project,header(headers,"X-CWR-Project-Name"),now);
     /* A daemon outage stops quota optimization, not business routing. Keep
      * ownership of affinity and use the host's current available candidates. */
     model=text(get(metadata,"requested_model"));if(!model)model=text(either(request,"Model","model"));
@@ -544,6 +592,24 @@ J *cwr_scheduler_pick(J *request) {
     strcpy(key.provider,"codex");session_identity(metadata,headers,key.session,parent);
     selection=text(get(metadata,"selection_id"));
     if(!enabled){decision_reason="host_selected";goto done;}
+    const char *pin=text(get(metadata,"pinned_auth_id"));
+    if(restricted) {
+        // Intersect before replay, affinity, pins and standby selection. Never
+        // return an unhandled result for a Codex request outside the allowlist.
+        J *allowed=key_accounts(config,scope);
+        if(!allowed){reject(result,"key_unbound");goto done;}
+        if(pin&&!contains_sorted(allowed,pin)){reject(result,"key_account_denied");goto done;}
+        filtered=json_object_new_array();
+        if(!filtered){reject(result,"scheduler_unavailable");goto done;}
+        for(size_t i=0;i<length(candidates);i++) {
+            J *candidate=json_object_array_get_idx(candidates,i);
+            if(strcmp(text(either(candidate,"Provider","provider")),"codex"))continue;
+            const char *id=text(either(candidate,"ID","id"));
+            if(contains_sorted(allowed,id)&&!forbidden(id))json_object_array_add(filtered,json_object_get(candidate));
+        }
+        candidates=filtered;
+        if(!length(candidates)){reject(result,"key_no_candidate");goto done;}
+    }
     if(selection)for(unsigned i=0;i<SLOTS;i++)if(pending[i].expires>now&&!strcmp(pending[i].id,selection)) {
         int slot=pending[i].session_slot;
         int current=slot<0||(sessions[slot].expires>now&&sessions[slot].generation==pending[i].generation);
@@ -551,7 +617,7 @@ J *cwr_scheduler_pick(J *request) {
             const char *digest=text(get(identity(pending[i].account),"binding"));
             current=digest && !strcmp(digest,pending[i].replay_binding);
         }
-        if(current&&candidate_index(candidates,pending[i].account)>=0&&!held(pending[i].account)&&!forbidden(pending[i].account)) {
+        if(current&&(!restricted||!pin||!strcmp(pin,pending[i].account))&&candidate_index(candidates,pending[i].account)>=0&&!held(pending[i].account)&&!forbidden(pending[i].account)) {
             json_object_object_add(result,"Handled",json_object_new_boolean(1));
             json_object_object_add(result,"AuthID",json_object_new_string(pending[i].account));decision_reason=pending[i].reason[0]?pending[i].reason:"available_pool";goto done;
         }
@@ -561,7 +627,6 @@ J *cwr_scheduler_pick(J *request) {
     if(own>=0&&sessions[own].account[0]&&invalid_binding(&sessions[own]))detach(&sessions[own],now,0);
     if((own<0||!sessions[own].detached)&&parent[0]&&boolean_default(config,"subagent_affinity",1)&&(own<0||!sessions[own].account[0]))bound=parent_binding(&key,parent,now);
     int chosen=-1,preserve=0,detached=own>=0&&sessions[own].detached;
-    const char *pin=text(get(metadata,"pinned_auth_id"));
     if(pin) {
         chosen=candidate_index(candidates,pin);preserve=1;decision_reason="pinned";
         if(chosen<0||forbidden(pin)||held(pin)||inflight(pin,now)>=(unsigned)json_object_get_int(get(config,"max_inflight"))){reject(result,"scheduler_busy");goto done;}
@@ -574,7 +639,7 @@ J *cwr_scheduler_pick(J *request) {
             if(own>=0&&sessions[own].account[0]&&(!rebind||strcmp(rebind,"any")))preserve=1;else detached=1;
         }
     }
-    J *projects=get(config,"projects");
+    J *projects=restricted?NULL:get(config,"projects");
     for(size_t i=0;i<length(projects);i++) {
         J *p=json_object_array_get_idx(projects,i);
         if(!strcmp(text(get(p,"project")),key.project)){preference=get(p,"accounts");break;}
@@ -599,6 +664,7 @@ J *cwr_scheduler_pick(J *request) {
     if(!account || chosen_load>=(unsigned)json_object_get_int(get(config,"max_inflight"))){reject(result,"scheduler_busy");goto done;}
     if(!decision_reason) {
         if(own>=0&&sessions[own].failed_until>now)decision_reason="failover";
+        else if(restricted)decision_reason="key_binding";
         else {
             int preferred=0;for(size_t i=0;i<length(preference);i++)if(!strcmp(text(json_object_array_get_idx(preference,i)),account)){preferred=1;break;}
             int state_index=object_index(get(snapshot,"accounts"),account);J *state=state_index<0?NULL:json_object_array_get_idx(get(snapshot,"accounts"),(size_t)state_index);
@@ -640,7 +706,7 @@ done:
             if(key.session[0])json_object_object_add(t,"session",json_object_new_string(key.session));
             if(parent[0])json_object_object_add(t,"parent_session",json_object_new_string(parent));
             if(picked)json_object_object_add(t,"account_id",json_object_new_string(picked));
-            json_object_object_add(t,"reason",json_object_new_string(rejected?"scheduler_busy":decision_reason?decision_reason:"unknown"));
+            json_object_object_add(t,"reason",json_object_new_string(rejected?text(get(result,"RejectCode")):decision_reason?decision_reason:"unknown"));
             json_object_object_add(t,"status",json_object_new_string(rejected?"not_sent":"selected"));
             json_object_object_add(evidence,"snapshot_fresh",json_object_new_boolean(deadline>now));
             json_object_object_add(evidence,"candidate_count",json_object_new_int64((int64_t)length(candidates)));
@@ -650,5 +716,6 @@ done:
             cwr_traffic_emit(selection,t);json_object_put(t);
         }
     }
+    json_object_put(filtered);
     pthread_mutex_unlock(&lock);return reply(result);
 }

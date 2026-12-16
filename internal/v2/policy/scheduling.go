@@ -32,7 +32,15 @@ func (p *ThresholdPercent) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+const (
+	RoutingProject = "project"
+	RoutingAPIKey  = "api_key"
+)
+
 type SchedulingConfig struct {
+	RoutingMode string `json:"routing_mode"`
+	// Keys are authenticated CPA caller scopes, never plaintext API keys.
+	KeyAccounts         map[string][]string `json:"key_accounts"`
 	Enabled             bool                `json:"enabled"`
 	PreferPro           bool                `json:"prefer_pro"`
 	PreferReset         bool                `json:"prefer_reset"`
@@ -56,12 +64,13 @@ type ResetConfig struct {
 }
 
 func DefaultScheduling() SchedulingConfig {
-	return SchedulingConfig{PreferReset: true, StandbyQueryPercent: 10, EarlySwitchPercent: 5, QuotaMaxAgeSeconds: 300, SessionTTLSeconds: 1800, SubagentAffinity: true, RebindOn: "quota", MaxInflight: 2, Projects: []ProjectPreference{}, Cards: ResetConfig{PollSeconds: 900, ExpirySeconds: 86400, ForceBeforeSeconds: 1800, MinUsedPercent: 80}}
+	return SchedulingConfig{RoutingMode: RoutingProject, KeyAccounts: map[string][]string{}, PreferReset: true, StandbyQueryPercent: 10, EarlySwitchPercent: 5, QuotaMaxAgeSeconds: 300, SessionTTLSeconds: 1800, SubagentAffinity: true, RebindOn: "quota", MaxInflight: 2, Projects: []ProjectPreference{}, Cards: ResetConfig{PollSeconds: 900, ExpirySeconds: 86400, ForceBeforeSeconds: 1800, MinUsedPercent: 80}}
 }
 func RoutingLabel(s string) bool {
 	return len(s) > 0 && len(s) <= 256 && strings.IndexFunc(s, func(r rune) bool { return unicode.IsControl(r) || r == '"' || r == '\\' }) < 0
 }
 
+var callerScope = regexp.MustCompile("^[a-f0-9]{64}$")
 var launcherProject = regexp.MustCompile("^[A-Za-z0-9._:-]{1,128}$")
 var DirectoryProject = regexp.MustCompile("^dir-[a-f0-9]{64}$")
 
@@ -92,6 +101,21 @@ func ProjectDirectoryKey(directory string) (string, bool) {
 	return "", false
 }
 func (c SchedulingConfig) Validate() error {
+	if c.RoutingMode != RoutingProject && c.RoutingMode != RoutingAPIKey || c.KeyAccounts == nil || len(c.KeyAccounts) > 10000 {
+		return ErrScheduling
+	}
+	for scope, accounts := range c.KeyAccounts {
+		if !callerScope.MatchString(scope) || len(accounts) == 0 || len(accounts) > 10000 {
+			return ErrScheduling
+		}
+		seen := make(map[string]bool, len(accounts))
+		for _, id := range accounts {
+			if !RoutingLabel(id) || strings.TrimSpace(id) == "" || seen[id] {
+				return ErrScheduling
+			}
+			seen[id] = true
+		}
+	}
 	if c.EarlySwitchPercent < 0 || c.StandbyQueryPercent < c.EarlySwitchPercent || c.StandbyQueryPercent > 100 {
 		return ErrScheduling
 	}

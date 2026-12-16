@@ -28,7 +28,7 @@ test('unnamed CPA keys resolve to masked identities without persisting or postin
     if (management) return {'api-keys': [clientKey]};
     return {callers: [caller]};
   });
-  assert.deepEqual(identities[caller], {name: '', maskedKey: 'sk-e••••••••1234', fingerprint: nameFingerprint(origin, clientKey)});
+  assert.deepEqual(identities[caller], {scope: callerDigest('cli-proxy-api:caller-scope:v1\0' + clientKey), name: '', maskedKey: 'sk-e••••••••1234', fingerprint: nameFingerprint(origin, clientKey)});
   assert.equal(JSON.stringify(calls).includes(clientKey), false);
   assert.equal(JSON.stringify(identities).includes(clientKey), false);
   await assert.rejects(resolveCallerKeys(context, '/v0/management/codex-window-refresh/v2', async () => ({'api-keys': 'invalid'})), /invalid_caller_keys/);
@@ -5021,4 +5021,65 @@ test('weekly-only account details explain the plan recognized by the backend', a
     } else assert.match(five, /尚无额度数据/);
     assert.equal(ui.get('accounts').children[index].children[4].textContent, ['可用', '额度数据不完整', '仅有周额度'][index]);
   }
+});
+
+test('API Key mode keeps separate multi-account drafts, masks keys and preserves missing bindings until removed', async () => {
+  const first = 'test-private-key-for-first', second = 'test-private-key-for-second';
+  const digest = key => callerDigest('cli-proxy-api:caller-scope:v1\0' + key);
+  let keys = [first, second];
+  const ui = schedulingPanel((url, options) => {
+    if (url.endsWith('/api-keys')) return keys ? [200, {'api-keys': keys}] : [503, {error: 'backend_unavailable'}];
+    if (url.endsWith('/traffic-callers')) return [200, {callers: JSON.parse(options.body).scopes.map(scope => 'caller-' + scope)}];
+    if (url.includes('/accounts?')) return [200, accountPage(1, ['a-one', 'b-two'].map(id => ({id, status:'available'})))];
+  });
+  const saves = () => ui.calls.filter(call => call.url.endsWith('/scheduling') && call.method === 'POST').map(call => JSON.parse(call.body).config);
+  await openScheduling(ui);
+  assert.equal(ui.get('routing-mode').value, 'project');
+  editScheduling(ui, 'routing-projects', 'work = b-two');
+  ui.get('routing-enabled').checked = true;
+  editScheduling(ui, 'routing-mode', 'api_key');
+  assert.equal(ui.get('routing-project-pane').hidden, true);
+  assert.match(ui.get('routing-key-summary').textContent, /2 个未绑定/);
+  assert.ok(!ui.get('routing-key-list').textContent.includes(first));
+  addRoutingAccount(ui); addRoutingAccount(ui);
+  assert.equal(ui.get('routing-key-accounts').children.length, 2);
+  ui.get('routing-key-list').children[1].children[0].onclick();
+  assert.ok(routingButtons(ui).every(box => !box.checked));
+  addRoutingAccount(ui);
+  assert.equal(saves().length, 0);
+  await submitScheduling(ui);
+  const bindings = {[digest(first)]: ['a-one', 'b-two'], [digest(second)]: ['a-one']};
+  assert.deepEqual(saves()[0].key_accounts, bindings);
+  assert.equal(saves()[0].routing_mode, 'api_key');
+  assert.equal(JSON.stringify(ui.calls).includes(first), false);
+  editScheduling(ui, 'routing-mode', 'project');
+  assert.deepEqual(routingButtons(ui).map(box => box.checked), [false, true]);
+  await submitScheduling(ui);
+  assert.equal(saves()[1].routing_mode, 'project');
+  assert.deepEqual(saves()[1].key_accounts, bindings);
+  editScheduling(ui, 'routing-mode', 'api_key');
+  keys = null; await ui.get('routing-key-refresh').onclick();
+  assert.match(ui.get('routing-key-summary').textContent, /失败/);
+  await submitScheduling(ui);
+  assert.deepEqual(saves()[2].key_accounts, bindings);
+  keys = [first]; await ui.get('routing-key-refresh').onclick();
+  assert.match(ui.get('routing-key-list').textContent, /已缺失/);
+  ui.get('routing-key-list').children[1].children[0].onclick();
+  ui.get('routing-key-accounts').children[0].onclick();
+  await submitScheduling(ui);
+  assert.deepEqual(saves()[3].key_accounts, {[digest(first)]: ['a-one', 'b-two']});
+  assert.deepEqual(saves()[3].projects, [{project:'work', accounts:['b-two']}]);
+});
+
+test('key routing status reflects the bridge acknowledgement and errors', async () => {
+  const state = {instance_id:'a', revision:2, routing_revision:1, config:schedulingFixture({enabled:true, routing_mode:'api_key', key_accounts:{}})};
+  const ui = schedulingPanel(url => url.endsWith('/scheduling') ? [200, structuredClone(state)] : null);
+  await openScheduling(ui);
+  assert.match(ui.get('routing-status').textContent, /等待同步/);
+  state.routing_revision = 2;
+  await ui.get('scheduling-reload').onclick();
+  assert.match(ui.get('routing-status').textContent, /已同步：API Key 绑定/);
+  state.routing_error = true;
+  await ui.get('scheduling-reload').onclick();
+  assert.match(ui.get('routing-status').textContent, /同步失败/);
 });

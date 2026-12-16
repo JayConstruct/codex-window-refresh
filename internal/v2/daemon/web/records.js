@@ -1,7 +1,7 @@
 (function (context) {
   'use strict';
 
-  const reasonNames = {early_switch: '五小时余额提前换号', session_affinity: '沿用会话', parent_affinity: '继承父会话', project_preference: '项目首选', quota_load: '额度与负载择优', failover: '故障重选', pinned: '指定账号', host_selected: '宿主选号', scheduler_busy: '绑定账号繁忙', account_unavailable: '账号不可用', available_pool: '可用候选分配', selection_reuse: '复用选号结果', unknown: '原因未提供'};
+  const reasonNames = {key_binding: 'Key 绑定账号', key_unbound: 'Key 未绑定', key_account_denied: '指定账号未绑定', key_no_candidate: '绑定范围内无可用账号', early_switch: '五小时余额提前换号', session_affinity: '沿用会话', parent_affinity: '继承父会话', project_preference: '项目首选', quota_load: '额度与负载择优', failover: '故障重选', pinned: '指定账号', host_selected: '宿主选号', scheduler_busy: '绑定账号繁忙', account_unavailable: '账号不可用', available_pool: '可用候选分配', selection_reuse: '复用选号结果', unknown: '原因未提供'};
   const triggerNames = {standby_query: '备用账号额度查询', manual: '手动唤醒', manual_single: '手动单账号', manual_batch: '手动批量', periodic: '定期查询', five_hour_expiry: '五小时到期', weekly_expiry: '周额度到期', initial_sync: '初始核实', wake_preflight: '唤醒前核实', wake_verification: '发送后核实', five_hour_reset: '五小时重置', weekly_reset: '周额度重置', daily: '每日容量准备', prompt_generation: '手动生成', reset_expiry: '临近到期', expiry_reset: '临近到期', manual_generation: '手动生成', shared_query: '合并查询需求'};
   const kindNames = {query: '额度查询', quota_query: '额度查询', wake: '窗口唤醒', generation: '候选生成', prompt_generation: '候选生成', reset: '重置卡使用', reset_card: '重置卡使用', reset_query: '重置卡详情', reset_consume: '重置卡使用'};
   const own = (value, key) => value != null && Object.hasOwn(value, key);
@@ -107,6 +107,10 @@
     switch (source.reason || record?.reason) {
       case 'session_affinity': return '继续使用当前会话的账号。';
       case 'parent_affinity': return '与父会话使用同一个账号。';
+      case 'key_binding': return '从此 API Key 绑定的账号中选择。';
+      case 'key_unbound': return '此 API Key 没有绑定账号，请求已拒绝。';
+      case 'key_account_denied': return '指定账号不在此 API Key 的绑定范围内，请求已拒绝。';
+      case 'key_no_candidate': return '此 API Key 绑定的账号都不可用，请求已拒绝。';
       case 'project_preference': return '这是该项目设置的首选账号。';
       case 'available_pool': return '从当时可用的账号中选中了这个账号。';
       case 'selection_reuse': return '继续使用此前选中的账号。';
