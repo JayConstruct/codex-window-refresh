@@ -123,13 +123,27 @@ static J *identity(const char *id) {
     J *list=get(snapshot,"identities");int index=object_index(list,id);
     return index<0?NULL:json_object_array_get_idx(list,(size_t)index);
 }
+/* CPA config credentials have no auth file. Their stable ID already binds
+ * the key and endpoint. Only use it for affinity, never as quota evidence. */
+static const char *session_binding(const char *id,J *state) {
+    if(state)return text(get(state,"binding"));
+    const char prefix[]="codex:apikey:";
+    if(strncmp(id,prefix,sizeof(prefix)-1))return NULL;
+    const char *hash=id+sizeof(prefix)-1;
+    if(strspn(hash,"0123456789abcdef")!=12)return NULL;
+    const char *suffix=hash+12;
+    if(!*suffix)return id;
+    if(*suffix!='-'||suffix[1]<'1'||suffix[1]>'9')return NULL;
+    return strspn(suffix+1,"0123456789")==strlen(suffix+1)?id:NULL;
+}
 static int invalid_binding(Affinity *binding) {
     J *config=get(snapshot,"config");
     if(key_mode(config)&&!contains_sorted(key_accounts(config,binding->key.scope),binding->account))return 1;
     if(deadline<=monotonic())return 0;
     J *current=identity(binding->account);
-    const char *digest=text(get(current,"binding")),*status=text(get(current,"status"));
-    return !digest||strcmp(digest,binding->binding)||!status||!strcmp(status,"disabled")||!strcmp(status,"removed")||!strcmp(status,"binding_unavailable")||(deadline>monotonic()&&contains_sorted(get(snapshot,"exhausted"),binding->account));
+    const char *digest=session_binding(binding->account,current),*status=text(get(current,"status"));
+    if(!digest||strcmp(digest,binding->binding)||contains_sorted(get(snapshot,"exhausted"),binding->account))return 1;
+    return current&&(!status||!strcmp(status,"disabled")||!strcmp(status,"removed")||!strcmp(status,"binding_unavailable"));
 }
 static void detach(Affinity *binding,time_t now,int failed) {
     if(failed&&binding->account[0]) {
@@ -140,7 +154,7 @@ static void detach(Affinity *binding,time_t now,int failed) {
 }
 static int bind_session(const SessionKey *key,const char *account,time_t now,int ttl,int detached) {
     if(!key->scope[0]||!key->session[0]||!key->model[0])return -1;
-    const char *digest=text(get(identity(account),"binding"));if(!digest)return -1;
+    const char *digest=session_binding(account,identity(account));if(!digest)return -1;
     int found=find_session(key,now);
     unsigned slot=found>=0?(unsigned)found:0;
     if(found<0)for(unsigned i=0;i<SLOTS;i++) {

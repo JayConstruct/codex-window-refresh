@@ -26,6 +26,8 @@ let runningTrafficAccount = null;
 const callerScope = hash('cli-proxy-api:caller-scope:v1\0' + callerKey), callerID = 'caller-' + hash('fixture-db-salt\0caller\0' + callerScope);
 const unusedCallerKey = 'fixture-unused-client-4321', unusedCallerScope = hash('cli-proxy-api:caller-scope:v1\0' + unusedCallerKey);
 const unusedCallerID = 'caller-' + hash('fixture-db-salt\0caller\0' + unusedCallerScope);
+const providerKey = 'fixture-provider-key', providerBase = 'https://provider.example/v1';
+const providerID = 'codex:apikey:' + hash(['codex:apikey',providerKey,providerBase,'','',''].join('\0')).slice(0,12);
 const callerLookups = [];
 const output = process.env.CWR_SCREENSHOT_DIR || join(tmpdir(), 'cwr-v2-panel-preview');
 const temporary = await mkdtemp(join(tmpdir(), 'cwr-v2-browser-'));
@@ -193,6 +195,11 @@ try {
         response.writeHead(200, {'Content-Type': name === 'status' ? 'text/html; charset=utf-8' : name.endsWith('.js') ? 'text/javascript' : 'text/css',
           'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"});
         response.end(await readFile(name === 'panel.js' && process.env.CWR_FIXTURE_PANEL_JS || join(root, 'internal/v2/daemon/web', filenames[name]))); return;
+      }
+      if (callerNamesOnly && url.pathname === '/cpa/v0/management/codex-api-key') {
+        assert.equal(request.headers.authorization, 'Bearer ' + fixtureKey);
+        assert.equal(request.method, 'GET'); reads.push(url.pathname);
+        json(response, 200, {'codex-api-key':[{'api-key':providerKey, 'base-url':providerBase}]}); return;
       }
       if (callerNamesOnly && url.pathname === '/cpa/v0/management/api-keys') {
         assert.equal(request.headers.authorization, 'Bearer ' + fixtureKey);
@@ -1161,15 +1168,24 @@ try {
     await waitFor(() => evaluate(`document.querySelector('#routing-key-list button')?.textContent.includes('尚无请求的电脑')`), 'Configured Key missing from scheduling');
     await evaluate(`document.getElementById('routing-enabled').click();document.querySelector('#routing-account-list input').click();document.querySelectorAll('#routing-account-list input')[1].click()`);
     assert.equal(await evaluate(`document.querySelectorAll('#routing-key-accounts button').length`), 2);
+    assert.ok(!reads.includes('/cpa/v0/management/codex-api-key'));
+    await evaluate(`document.getElementById('routing-account-source').value='provider';document.getElementById('routing-account-source').dispatchEvent(new Event('change',{bubbles:true}))`);
+    await waitFor(() => evaluate(`document.querySelector('#routing-account-list')?.textContent.includes('${providerID}')`), 'Codex provider missing');
+    await evaluate(`document.querySelector('#routing-account-list input').click()`);
+    assert.equal(await evaluate(`document.querySelectorAll('#routing-key-accounts button').length`), 3);
+    assert.equal(await evaluate(`(document.body.innerHTML + JSON.stringify(localStorage)).includes('${providerKey}')`), false);
     assert.equal(await evaluate(`document.querySelector('[data-view=scheduling]').innerHTML.includes(${JSON.stringify(unusedCallerKey)})`), false);
     for (const width of [1586, 390]) {
       await cdp('Emulation.setDeviceMetricsOverride', {width, height: width === 390 ? 844 : 992, deviceScaleFactor: 1, mobile: width === 390});
       assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'), true, 'API Key editor overflowed the page');
+      await evaluate("document.getElementById('routing-account-list').scrollIntoView({block:'center'})");
+      assert.equal(await evaluate("document.getElementById('routing-account-list').scrollWidth<=document.getElementById('routing-account-list').clientWidth"), true, 'Provider Key row overflowed the list');
       await screenshot('key-routing-' + width + '.png');
     }
     await evaluate(`document.getElementById('scheduling-save').click()`);
     await waitFor(() => schedulingConfig.routing_mode === 'api_key', 'Key bindings were not saved');
-    assert.deepEqual(schedulingConfig.key_accounts, {[unusedCallerScope]: ['codex-01', 'codex-02']});
+    assert.deepEqual(schedulingConfig.key_accounts, {[unusedCallerScope]: ['codex-01', 'codex-02', providerID]});
+    assert.equal(posts[0].body.includes(providerKey), false);
     assert.equal(posts.length, 1);
     assert.equal(posts[0].body.includes(unusedCallerKey), false);
     assert.equal(exceptions.length, 0, JSON.stringify(exceptions));

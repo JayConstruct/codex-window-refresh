@@ -2,18 +2,18 @@
 
 CLIProxyAPI 的 Codex 账号额度查询与窗口唤醒插件，插件 ID 为 `codex-window-refresh`。当前主线为 **V2：C 原生接入层 + 独立 Go 后台 + SQLite**。
 
-当前后台与客户端安装包为 **v0.2.0-rc.47**，原生接入层为 **v0.2.0-rc.47**，数据库为 **schema 12**。本版新增 API Key 绑定模式，可为每个 Key 限定可用账号。已有项目调度规则默认保留。升级步骤见 [发布说明](docs/releases/v0.2.0-rc.47.md)。
+当前后台与客户端安装包为 **v0.2.0-rc.48**，原生接入层为 **v0.2.0-rc.48**，数据库为 **schema 12**。本版支持在项目首选和 API Key 绑定中选择 CPA 的上游 Codex API Key。已有调度规则保留。升级步骤见 [发布说明](docs/releases/v0.2.0-rc.48.md)。
 
 ## 安装与更新
 
-服务端支持 Debian 12/13、Linux amd64/arm64。首次切换 V2 或从 rc.46 及更早版本升级时，执行：
+服务端支持 Debian 12/13、Linux amd64/arm64。首次切换 V2 或从 rc.47 及更早版本升级时，执行：
 
 ```sh
 curl -fSL https://raw.githubusercontent.com/JayConstruct/codex-window-refresh/main/scripts/install-v2.sh -o /tmp/cwr-v2-install.sh
-sudo bash /tmp/cwr-v2-install.sh --version v0.2.0-rc.47 --restart
+sudo bash /tmp/cwr-v2-install.sh --version v0.2.0-rc.48 --restart
 ```
 
-从 rc.46 或更早版本升级时，请使用 `--restart` 重启 CPA，加载支持 API Key 绑定的原生接入层。完成后强制刷新网页。首次切换成功后会清除本插件的 V1 策略、状态、旧版本及临时恢复副本；后续更新保留 V2 数据。升级前应另存一致备份，schema 12 不能由旧后台直接打开，回退须恢复与旧后台匹配的数据库。
+从 rc.47 或更早版本升级时，请使用 `--restart` 重启 CPA，加载支持上游 Codex API Key 会话保持的原生接入层。完成后强制刷新网页。首次切换成功后会清除本插件的 V1 策略、状态、旧版本及临时恢复副本；后续更新保留 V2 数据。升级前应另存一致备份，schema 12 不能由旧后台直接打开，回退须恢复与旧后台匹配的数据库。
 
 完整参数、用户服务、离线安装与失败恢复见 [V2 安装指南](docs/user/install.md)。下载与 SHA-256 校验文件见 [Releases](https://github.com/JayConstruct/codex-window-refresh/releases)。
 
@@ -32,7 +32,8 @@ V1 用户继续使用 [V1 安装指南](docs/legacy/v1/install.md)；`scripts/in
 
 ## 当前 V2 行为
 
-- “账号调度”新增 [API Key 绑定](docs/user/account-scheduling.md#api-key-绑定)。每个 Key 可勾选多个账号，未绑定的 Key 会被拒绝。默认仍为“项目首选”。
+- [上游 Codex API Key 调度](docs/user/account-scheduling.md#上游-codex-api-key)。在“账号调度”切换到“AI 提供商 · Codex”，可与登录账号混选。
+- “账号调度”支持 [API Key 绑定](docs/user/account-scheduling.md#api-key-绑定)。每个 Key 可勾选多个账号，未绑定的 Key 会被拒绝。默认仍为“项目首选”。
 - Codex 调度台统一展示账号容量、耗尽窗口、后台任务及待办；用户请求、插件调用与分流分析按真实观测展示，缺失证据保留为未知。
 - 支持单账号、批量及可选自动额度查询；额度查询不发送模型请求。
 - 页面连接后默认自动读取后台状态；“同步 CPA”只核对宿主本地账号，不查询上游额度。关闭页面不终止后台任务。

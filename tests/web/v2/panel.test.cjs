@@ -5023,6 +5023,87 @@ test('weekly-only account details explain the plan recognized by the backend', a
   }
 });
 
+test('Codex provider IDs use CPA ordering, sorted headers, connection pool and duplicate suffixes', () => {
+  const {codexProviderAccounts} = require('../../../internal/v2/daemon/web/panel.js');
+  const row = {'api-key':'  fixture-provider-key ', 'base-url':'https://provider.example/v1', 'auth-index':'not-an-auth-id'};
+  const rich = {...row, headers:{Z:'last', A:'first'}, prefix:'p', 'proxy-url':'https://proxy.example', 'connection-pool':{enabled:false,'idle-conn-timeout':'1s','max-idle-conns-per-host':2}};
+  const accounts = codexProviderAccounts({'codex-api-key':[row, rich, {...row, weight:0}]});
+  const id = 'codex:apikey:' + digest('codex:apikey\0fixture-provider-key\0https://provider.example/v1\0\0\0').slice(0, 12);
+  const pooled = 'codex:apikey:' + digest(['codex:apikey','fixture-provider-key','https://provider.example/v1','https://proxy.example','p','A\0first\0Z\0last\0','pool:false','1s','2'].join('\0')).slice(0, 12);
+  assert.deepEqual(accounts.map(a => a.id), [id, pooled, id + '-1']);
+  assert.equal(accounts[2].status, 'disabled');
+  assert.doesNotMatch(JSON.stringify(accounts), /fixture-provider-key|example|not-an-auth-id|first|last/);
+  for (const bad of [null, {}, {...row, headers:{A:42}}, {...row, prefix:'a\0b'}]) {
+    assert.throws(() => codexProviderAccounts({'codex-api-key':[bad]}), /invalid_codex_provider/);
+  }
+});
+
+test('provider accounts mix with logins across both modes, stay local and remain removable after rotation', async () => {
+  const key = 'fixture-provider-key', client = 'fixture-client-key';
+  const id = 'codex:apikey:' + digest('codex:apikey\0fixture-provider-key\0https://provider.example/v1\0\0\0').slice(0, 12);
+  const scope = digest('cli-proxy-api:caller-scope:v1\0' + client);
+  let entries = [{'api-key':key, 'base-url':'https://provider.example/v1'}];
+  const ui = schedulingPanel(url => {
+    if (url.endsWith('/api-keys')) return [200, {'api-keys':[client]}];
+    if (url.endsWith('/traffic-callers')) return [200, {callers:['caller-' + scope]}];
+    if (url.endsWith('/codex-api-key')) return entries ? [200, {'codex-api-key': entries}] : [503, {}];
+    if (url.includes('/accounts?')) return [200, accountPage(1, [{id:'login', status:'available'}])];
+  });
+  const source = async value => { ui.get('routing-account-source').value = value; await ui.get('routing-account-source').onchange(); };
+  await openScheduling(ui);
+  assert.ok(!ui.calls.some(call => call.url.endsWith('/codex-api-key')));
+  editScheduling(ui, 'routing-projects', 'work = login');
+  await source('provider');
+  assert.ok(ui.get('routing-account-list').textContent.includes(maskedAPIKey(key)));
+  assert.ok(!ui.get('routing-account-list').textContent.includes(key));
+  addRoutingAccount(ui);
+  editScheduling(ui, 'routing-mode', 'api_key');
+  addRoutingAccount(ui);
+  await source('login');
+  addRoutingAccount(ui);
+  await submitScheduling(ui);
+  const saved = JSON.parse(ui.calls.find(call => call.url.endsWith('/scheduling') && call.method === 'POST').body).config;
+  assert.deepEqual(saved.projects, [{project:'work', accounts:['login', id]}]);
+  assert.deepEqual(saved.key_accounts, {[scope]:[id, 'login']});
+  assert.doesNotMatch(JSON.stringify(ui.calls), /fixture-provider-key|provider\.example/);
+  entries = null; await source('provider');
+  assert.match(ui.get('routing-accounts-message').textContent, /失败/);
+  assert.equal(ui.get('routing-key-accounts').children.length, 2);
+  entries = []; await ui.get('routing-accounts-refresh').onclick();
+  assert.match(ui.get('routing-account-list').textContent, /已缺失/);
+  const [box] = routingButtons(ui);
+  assert.ok(box.checked && !box.disabled);
+  box.checked = false; box.onchange();
+  assert.equal(routingButtons(ui).length, 0);
+  assert.equal(ui.get('routing-key-accounts').children.length, 1);
+});
+
+test('provider filtering and paging are local and stale provider reads cannot replace login accounts', async () => {
+  const entries = Array.from({length:13}, (_, i) => ({'api-key':'fake-provider-secret-' + String(i).padStart(4, '0')}));
+  let reads = 0, finish;
+  const ui = schedulingPanel(url => {
+    if (!url.endsWith('/codex-api-key')) return;
+    const response = [200, {'codex-api-key':entries}];
+    if (++reads === 1) return response;
+    return new Promise(resolve => { finish = () => resolve(response); });
+  });
+  await openScheduling(ui);
+  const source = ui.get('routing-account-source'), search = ui.get('routing-account-search');
+  source.value = 'provider'; await source.onchange();
+  assert.equal(routingButtons(ui).length, 12);
+  await ui.get('routing-account-next').onclick();
+  assert.equal(routingButtons(ui).length, 1);
+  search.value = '0005'; search.oninput();
+  assert.match(ui.get('routing-account-list').textContent, /••••0005/);
+  assert.equal(reads, 1);
+  const pending = ui.get('routing-accounts-refresh').onclick();
+  await flush();
+  source.value = 'login'; await source.onchange();
+  finish(); await pending;
+  assert.match(ui.get('routing-account-list').textContent, /codex-01/);
+  assert.doesNotMatch(ui.get('routing-account-list').textContent, /codex:apikey:/);
+});
+
 test('API Key mode keeps separate multi-account drafts, masks keys and preserves missing bindings until removed', async () => {
   const first = 'test-private-key-for-first', second = 'test-private-key-for-second';
   const digest = key => callerDigest('cli-proxy-api:caller-scope:v1\0' + key);

@@ -50,4 +50,9 @@
 | `internal/api/handlers/management/auth_files_fields.go` | `7304b06d90fcfa59198890e39da70ab0d436c87d` | [source](https://github.com/router-for-me/CLIProxyAPI/blob/3de4e248f6bb12fc7dfafb183404f3b248578922/internal/api/handlers/management/auth_files_fields.go) |
 | `internal/api/handlers/management/auth_files.go` | `0a4ed74f70f5d62c9ed74988334239ec05c6c587` | [source](https://github.com/router-for-me/CLIProxyAPI/blob/3de4e248f6bb12fc7dfafb183404f3b248578922/internal/api/handlers/management/auth_files.go) |
 | `internal/api/server_management_v8.go` | `7f68dad013406a70ebee6f34c4ba1daae096568a` | [source](https://github.com/router-for-me/CLIProxyAPI/blob/3de4e248f6bb12fc7dfafb183404f3b248578922/internal/api/server_management_v8.go) |
+| `internal/api/handlers/management/config_lists.go` | `0d978ab1cfffa7c6f26714a9d60b3afa1be77651` | [source](https://github.com/router-for-me/CLIProxyAPI/blob/3de4e248f6bb12fc7dfafb183404f3b248578922/internal/api/handlers/management/config_lists.go) |
+| `internal/api/handlers/management/config_auth_index.go` | `9d38363e25b13815a30f77ead88817ddacca913a` | [source](https://github.com/router-for-me/CLIProxyAPI/blob/3de4e248f6bb12fc7dfafb183404f3b248578922/internal/api/handlers/management/config_auth_index.go) |
+| `internal/watcher/synthesizer/config.go` | `ae9e015700b92c719a87bb29fc0e8fe6827c3394` | [source](https://github.com/router-for-me/CLIProxyAPI/blob/3de4e248f6bb12fc7dfafb183404f3b248578922/internal/watcher/synthesizer/config.go) |
+| `internal/watcher/synthesizer/helpers.go` | `e98621938803d1a5e19527da23e6972bfddc0aa9` | [source](https://github.com/router-for-me/CLIProxyAPI/blob/3de4e248f6bb12fc7dfafb183404f3b248578922/internal/watcher/synthesizer/helpers.go) |
+| `internal/config/config_normalization.go` | `12aa39822e8a0d655262413cc21f30a706984d25` | [source](https://github.com/router-for-me/CLIProxyAPI/blob/3de4e248f6bb12fc7dfafb183404f3b248578922/internal/config/config_normalization.go) |
 

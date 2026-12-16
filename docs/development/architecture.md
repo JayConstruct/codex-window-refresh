@@ -2,7 +2,7 @@
 
 新版网页采用浅色运行总览与侧栏布局，账号查询、全池筛选、任务历史及 CPA 同步连接实际后台。源码已接入批量随机延迟、定期及窗口到期额度查询、模型与短句池配置、手动候选生成和 Codex 模型唤醒；自动查询及自动唤醒默认关闭。模型唤醒与可编辑生成提示词自 rc.8 提供，rc.7 不包含。界面、数据口径和验证方法见 [V2 网页面板](../user/panel.md)。
 
-当前后台与客户端安装包为 v0.2.0-rc.47，原生接入层为 v0.2.0-rc.47，数据库为 schema 12。已实现独立后台及 C 原生接入层，并有本地假宿主端到端测试；曾以空账号 CPA 隔离实例验证注册与管理转发，尚未完成真实账号查询或模型请求验收。当前部署步骤见 [安装指南](../user/install.md)，总体目标见 [重建设计](design.md)，接口约束见 [实施契约](contracts.md)。
+当前后台与客户端安装包为 v0.2.0-rc.48，原生接入层为 v0.2.0-rc.48，数据库为 schema 12。已实现独立后台及 C 原生接入层，并有本地假宿主端到端测试；曾以空账号 CPA 隔离实例验证注册与管理转发，尚未完成真实账号查询或模型请求验收。当前部署步骤见 [安装指南](../user/install.md)，总体目标见 [重建设计](design.md)，接口约束见 [实施契约](contracts.md)。
 
 ## 已实现
 
@@ -172,6 +172,12 @@ curl --unix-socket /absolute/private/run/daemon.sock http://localhost/healthz
 调度设置的 `routing_mode` 默认为 `project`，可设为 `api_key`。`key_accounts` 将 CPA 的 64 位小写十六进制调用方摘要映射到非空、无重复的账号 ID 列表。管理端保留两套规则，后台只发布当前模式的规则，在发送前对账号列表排序。原生选号器先取宿主 Codex 候选与绑定账号的交集，再检查预约、会话、显式账号和备用账号。未绑定返回 `key_unbound`，越界指定返回 `key_account_denied`，交集为空返回 `key_no_candidate`。
 
 启用 Key 模式时，后台要求接入层确认 `api_key` 模式。调度设置中的 `routing_revision` 记录后台最近成功发布的修订，`routing_error` 表示最近一次发布失败。宿主未调用插件选号器的路径不受此限制，详见[使用说明](../user/account-scheduling.md#api-key-绑定)。
+
+## 上游 Codex API Key 调度（rc.48）
+
+CPA 配置中的 Codex Key 没有认证文件。选择该来源时，面板从 CPA 管理接口读取 `codex-api-key`，按宿主的 `StableIDGenerator.Next` 规则在浏览器中计算选号 ID。输入依次为类型、Key、上游地址、代理、前缀、排序后的请求头以及可选的连接池设置。调度配置只记录账号 ID。接口与算法来源见[上游源码清单](../../third_party/cliproxyapi-reference/MANIFEST.md)。
+
+对于没有认证文件身份的 `codex:apikey:<12 位小写十六进制摘要>` 及其带数字后缀的同名项，原生接入层使用宿主 ID 保持会话。每次选号仍检查本次宿主候选和当前模式的限制。此身份不写入额度目录，也不作为备用额度查询的依据。
 
 ## 业务执行记录与分流分析（schema 12）
 

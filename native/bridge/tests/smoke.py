@@ -150,6 +150,35 @@ class NativeBridge(unittest.TestCase):
         self.assertEqual(self.management('scheduling')[1]['config'], settings['config'])
         self.assertEqual(self.models, 0)
 
+    def test_provider_key_routing_without_auth_file(self):
+        scope = 'c'*64
+        token = hashlib.sha256(b'codex:apikey\0fixture-provider-key\0https://provider.example/v1\0\0\0').hexdigest()[:12]
+        upstream = 'codex:apikey:' + token
+        candidate = {'ID': upstream, 'Provider': 'codex'}
+        login = {'ID': 'a', 'Provider': 'codex'}
+        snapshot = self.routing_snapshot([{'project':'work', 'accounts':[upstream]}], cap=32)
+        self.sticky_snapshot(snapshot)
+        def pick(session, candidates, parent=''):
+            return self.sticky_pick(session, scope=scope, project='work', candidates=candidates, parent=parent)[1]
+        self.assertEqual(pick('parent', [login, candidate])['AuthID'], upstream)
+        # Publishing the next quota snapshot must not clear a provider session.
+        snapshot['config']['projects'] = []
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(pick('parent', [login, candidate])['AuthID'], upstream)
+        self.assertEqual(pick('child', [login, candidate], 'parent')['AuthID'], upstream)
+        self.assertEqual(pick('other', [login, candidate])['AuthID'], 'a')
+        snapshot['config'].update(routing_mode='api_key', key_accounts={scope:[upstream]})
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(pick('other', [login, candidate])['AuthID'], upstream)
+        rotated = dict(candidate, ID='codex:apikey:0123456789ab')
+        self.assertEqual(pick('parent', [login, rotated])['RejectCode'], 'key_no_candidate')
+        snapshot['config']['key_accounts'] = {scope:['a']}
+        self.sticky_snapshot(snapshot)
+        self.assertEqual(pick('parent', [login, candidate])['AuthID'], 'a')
+        self.assertEqual(pick('parent', [candidate])['RejectCode'], 'key_no_candidate')
+        self.assertEqual(self.models, 0)
+        self.assertFalse(self.quota_requests)
+
     def test_key_routing_limits_sessions_replay_pins_and_standby(self):
         scope, other = 'a' * 64, 'b' * 64
         snapshot = self.routing_snapshot([{'project': 'work', 'accounts': ['a']}], cap=32)

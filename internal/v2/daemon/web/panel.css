@@ -518,9 +518,10 @@ body[data-page="history"] .sub-navigation button { min-height:40px; padding-bott
 .routing-account-pane>.info-note { grid-row:8; grid-column:1; }
 .routing-account-heading { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .routing-account-heading h3 { font-size:18px; }
-.routing-account-filters { display:flex; align-items:center; gap:10px; margin-top:12px; }
-.routing-account-filters input { flex:1; min-width:0; }
+.routing-account-filters { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-top:12px; }
+.routing-account-filters input { flex:1 1 155px; min-width:0; }
 .routing-account-filters select { width:130px; }
+#routing-account-source { width:166px; }
 .routing-account-list { display:grid; gap:0; margin-top:10px; max-height:188px; overflow-y:auto; border:1px solid var(--border-color); border-radius:9px; }
 .routing-account { min-width:0; padding:12px 13px; border-bottom:1px solid var(--border-color); overflow-wrap:anywhere; }
 .routing-account:has(.routing-account-checkbox),.routing-account-columns { display:grid; grid-template-columns:23px minmax(130px,1.1fr) minmax(100px,1fr) minmax(100px,1fr) minmax(85px,.7fr); align-items:center; gap:12px; min-height:46px; padding:5px 12px; }
@@ -533,6 +534,16 @@ body[data-page="history"] .sub-navigation button { min-height:40px; padding-bott
 .routing-account:last-child { border-bottom:0; }
 .routing-account[data-selected="true"] { background:var(--primary-soft); }
 .routing-account .field-help { font-size:11px; }
+@media (max-width:600px) {
+  #routing-account-list .routing-provider {
+    min-width:0; grid-template-columns:22px minmax(0,1fr) auto; gap:4px 8px; padding:9px;
+  }
+  .routing-provider .routing-account-checkbox { grid-row:1 / 3; }
+  .routing-provider .routing-account-identity small { display:none; }
+  .routing-provider .provider-mask { grid-area:2 / 2; font-size:12px; }
+  .routing-provider .provider-number { grid-area:1 / 3; text-align:center; font-size:12px; }
+  .routing-provider .status-badge { grid-area:2 / 3; }
+}
 .routing-account-pane>.info-note { margin-top:10px; padding-block:8px; font-size:11px; }
 .routing-account-pane details { margin-top:10px; }
 .routing-account-pane>.scheduling-advanced { padding-top:8px; }

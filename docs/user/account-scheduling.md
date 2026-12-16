@@ -19,6 +19,17 @@ rc.47 新增“API Key 绑定”，原有“项目首选”仍是默认模式。
 
 限制由本插件的选号器执行。候选包含 Codex 时只在该 Key 已绑定的 Codex 候选中选择，纯其他提供商请求仍交给 CPA。插件内部的额度查询、唤醒和重置卡操作沿用原有通道。后台短时离线时，原生接入层继续使用最近收到的绑定。CPA 启动后首次同步前、插件未加载或宿主未调用本选号器的执行路径，插件无法保证隔离。
 
+## 上游 Codex API Key
+
+在 CPA 的“AI 提供商 → Codex”中配置上游 Key 后，打开插件的“账号调度”，选择项目或客户端 Key。右侧将账号来源从“Codex 登录账号”切换到“AI 提供商 · Codex”，按打码 Key 和配置序号核对并勾选。两种来源可以混选，切换来源保留草稿。开启业务账号调度，点击“保存并应用”。
+
+- “已配置”只表示清单中有此项。实际选号取决于 CPA 为当前模型提供的候选。项目首选允许回退。API Key 绑定只允许使用已绑定的候选，没有可用候选时拒绝请求。
+- 浏览器按需读取同一 CPA 的 `GET /v0/management/codex-api-key`，在内存中计算 `codex:apikey:…` 账号 ID。完整上游 Key 不写入页面、浏览器存储或插件调度规则。配置序号仅供核对。
+- 修改上游 Key、地址、代理、前缀、请求头或连接池配置后，账号 ID 可能变化。点击“刷新账号”，勾选新条目，移除“已缺失”的旧条目并保存。插件不会按列表位置自动转移绑定。
+- 上游 Key 支持会话保持和并发限制。它们不参与登录账号的额度查询、窗口唤醒和重置卡操作。
+
+此功能从 rc.48 开始提供。请同时更新独立后台与原生接入层，重启 CPA 后强制刷新页面。
+
 ## 项目与账号
 
 rc.26 起支持客户端自动目录标识，无需维护 `projects.json`。rc.27 客户端默认使用已记住的 ID 或 `cliproxyapi`，提供商启动报错时可输入实际 ID 并保存；已有 rc.26 服务端可以继续使用。Linux/macOS 在运行 Codex 的电脑安装或更新客户端（Python 3.10+、curl，无需 sudo）：
@@ -32,7 +43,7 @@ curl -fSL -H 'Cache-Control: no-cache' https://raw.githubusercontent.com/JayCons
 Codeman 使用默认用户服务 `codeman-web.service` 时，一条命令安装本版客户端、配置入口并重启 Codeman：
 
 ```sh
-curl -fSL --retry 3 https://raw.githubusercontent.com/JayConstruct/codex-window-refresh/v0.2.0-rc.47/scripts/install-client.sh -o /tmp/cwr-client-install.sh && bash /tmp/cwr-client-install.sh --codeman-dir "$HOME/.codeman" && systemctl --user restart codeman-web.service
+curl -fSL --retry 3 https://raw.githubusercontent.com/JayConstruct/codex-window-refresh/v0.2.0-rc.48/scripts/install-client.sh -o /tmp/cwr-client-install.sh && bash /tmp/cwr-client-install.sh --codeman-dir "$HOME/.codeman" && systemctl --user restart codeman-web.service
 ```
 
 使用其他启动方式时，仅运行安装器，再通过原来的管理方式重启 Codeman。

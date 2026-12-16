@@ -161,6 +161,42 @@
     const characters = Array.from(typeof value === 'string' ? value.trim() : '');
     return characters.length > 12 ? characters.slice(0, 4).join('') + '••••••••' + characters.slice(-4).join('') : '••••••••';
   }
+  // Mirror CPA's synthesizeCodexStyleKeys and StableIDGenerator.Next. The
+  // management auth-index is not the AuthID accepted by scheduler.pick.
+  function codexProviderAccounts(data) {
+    const entries = data?.['codex-api-key'], counts = new Map(), accounts = [];
+    const invalid = () => { throw new Error('invalid_codex_provider'); };
+    if (!Array.isArray(entries) || entries.length > 10000) invalid();
+    const part = (value = '') => {
+      if (typeof value !== 'string' || value.includes('\0')) invalid();
+      return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+    };
+    for (const [index, entry] of entries.entries()) {
+      if (!entry || typeof entry['api-key'] !== 'string') invalid();
+      const key = part(entry['api-key']), base = part(entry['base-url']);
+      if (!key && !base) continue;
+      const headers = entry.headers ?? {};
+      if (typeof headers !== 'object' || Array.isArray(headers)) invalid();
+      let sorted = '';
+      for (const name of Object.keys(headers).sort()) {
+        if (!/^[\x21-\x7e]+$/.test(name) || typeof headers[name] !== 'string' || headers[name].includes('\0')) invalid();
+        sorted += name + '\0' + headers[name] + '\0';
+      }
+      const parts = ['codex:apikey', key, base, part(entry['proxy-url']), part(entry.prefix), sorted];
+      const pool = entry['connection-pool'];
+      if (pool != null) {
+        const max = pool['max-idle-conns-per-host'];
+        if (typeof pool !== 'object' || Array.isArray(pool) || pool.enabled != null && typeof pool.enabled !== 'boolean' || max != null && !Number.isSafeInteger(max)) invalid();
+        parts.push(['pool:' + (pool.enabled ?? ''), part(pool['idle-conn-timeout']), max ?? ''].join('\0'));
+      }
+      const hash = callerDigest(parts.join('\0')).slice(0, 12), duplicate = counts.get(hash) || 0;
+      counts.set(hash, duplicate + 1);
+      const id = 'codex:apikey:' + hash + (duplicate ? '-' + duplicate : '');
+      const disabled = entry.disabled === true || entry.weight != null && entry.weight <= 0;
+      accounts.push({id, number: index + 1, maskedKey: key ? maskedAPIKey(key) : '未设置', status: disabled ? 'disabled' : 'available'});
+    }
+    return accounts;
+  }
   async function resolveCallerKeys(context, base, request, namedOnly = false) {
     const names = readCallerNames(context, base), identities = Object.create(null);
     if (namedOnly && !Object.keys(names).length) return identities;
@@ -671,7 +707,7 @@
   if (typeof module !== 'undefined' && module.exports) Object.assign(module.exports, {resolveModelAccount, codexPromptPreset});
   if (typeof module !== 'undefined' && module.exports) Object.assign(module.exports, {createToastCenter});
   if (typeof module !== 'undefined' && module.exports) Object.assign(module.exports, {taskDiagnostic, resolveStatusAccount, sameStatusIdentity, independentAuthFile, maskedAccount, readDisplayPreference, skippedReason});
-  if (typeof module !== 'undefined' && module.exports) Object.assign(module.exports, {callerDigest, readCallerNames, resolveCallerNames, resolveCallerKeys, maskedAPIKey, saveCallerName});
+  if (typeof module !== 'undefined' && module.exports) Object.assign(module.exports, {callerDigest, readCallerNames, resolveCallerNames, resolveCallerKeys, maskedAPIKey, saveCallerName, codexProviderAccounts});
   if (typeof document === 'undefined') return;
 
   const context = globalThis, $ = id => document.getElementById(id);
@@ -2014,6 +2050,7 @@
     if (schedulingBusy) { schedulingNeedsVerification = true; schedulingDirty = true; }
     schedulingRead++; resetRead++; schedulingBusy = false; schedulingLoading = false;
     routingAccountsSequence++; routingAccountsLoading = false; routingAccountsBlocking = false; routingAccounts = null; routingKnownAccounts.clear(); clearTimeout(routingAccountTimer);
+    $('routing-account-source').value = 'login';
     routingObserved = []; routingObservedPage = 1;
     wakeConsentRequested = false;
     wakeLoading = false; wakePolling = false; wakeSaving = false; wakeSavingEnabled = null; manualWake.submitting = false; manualWake.reading = false; wakeJobsLoading = false; wakeHistoryRevision = -1;
@@ -2056,6 +2093,7 @@
       if (current !== generation) throw Object.assign(new Error('stale'), {code: 'stale'});
       if (!response.ok) throw Object.assign(new Error('request_failed'), {code: typeof data?.error === 'string' && Object.hasOwn(codes, data.error) ? data.error : 'network', status: response.status});
       if (data === null || typeof data !== 'object' || Array.isArray(data)) throw Object.assign(new Error('invalid_response'), {code: 'invalid_response'});
+      if (management && path === '/codex-api-key') return codexProviderAccounts(data);
       rememberDisplayIdentities(data); applyDisplayPrivacy(document.documentElement);
       return data;
     } catch (error) {
@@ -3205,25 +3243,46 @@
   $('routing-key-search').oninput = () => { routingKeyPage = 1; renderRoutingAccounts(); };
   $('routing-key-prev').onclick = () => { if (routingKeyPage > 1) routingKeyPage--; renderRoutingAccounts(); };
   $('routing-key-next').onclick = () => { routingKeyPage++; renderRoutingAccounts(); };
+  const routingProviders = () => $('routing-account-source').value === 'provider';
+  function providerPage(directory, target) {
+    const search = resolveDisplayAccount($('routing-account-search').value).toLowerCase();
+    const rows = directory.accounts.slice();
+    for (const id of target?.accounts || []) {
+      if (id.startsWith('codex:apikey:') && !directory.ids.has(id)) rows.push({id, status: 'missing'});
+    }
+    const matches = rows.filter(row => !search || row.id.includes(search) || row.maskedKey?.toLowerCase().includes(search));
+    const offset = Math.min(directory.offset, Math.max(0, Math.ceil(matches.length / 12) - 1) * 12);
+    directory.offset = offset;
+    return {accounts: matches.slice(offset, offset + 12), filter_total: matches.length, offset, next_after: offset + 12 < matches.length};
+  }
   function renderRoutingAccounts() {
     const byKey = routingByKey(), binding = byKey && renderRoutingKeys();
     const project = routingProjects.find(row => row.key === routingSelectedProject), current = connected && routingAccounts?.instance_id === views.instance;
     const target = byKey ? binding : project;
+    const provider = routingProviders(), page = current && provider ? providerPage(routingAccounts, target) : routingAccounts;
+    $('routing-account-status').hidden = provider;
+    const searchPrompt = provider ? '搜索账号 ID 或打码 Key' : '搜索账号 ID 或完整别称';
+    $('routing-account-search').placeholder = searchPrompt;
+    setAttribute($('routing-account-search'), 'aria-label', searchPrompt);
+    setText('routing-column-first', provider ? '上游 Key' : '五小时剩余');
+    setText('routing-column-second', provider ? '配置序号' : '周额度剩余');
     setText('routing-account-title', byKey ? '选择绑定账号' : project ? '为“' + (project.name || project.project || '未命名项目') + '”选择账号' : '选择项目后匹配账号');
     $('routing-accounts-refresh').disabled = !connected || routingAccountsLoading;
-    $('routing-account-previous').disabled = !current || routingAccountsBlocking || !routingAccountsPrevious.length;
-    $('routing-account-next').disabled = !current || routingAccountsBlocking || !routingAccounts.next_after;
+    $('routing-account-previous').disabled = !current || routingAccountsBlocking || !(provider ? page.offset : routingAccountsPrevious.length);
+    $('routing-account-next').disabled = !current || routingAccountsBlocking || !page.next_after;
     let info = '仅查看已有额度观测，不查询上游。加入后先保存设置；同一账号可被多个项目首选。';
     if (!connected) info = '网页未连接，账号清单待核实。';
     else if (routingAccountsError) info = routingAccountsError;
     else if (routingAccountsBlocking) info = '正在读取 CPA 已同步的账号清单…';
     else if (!current) info = '正在等待当前后台的账号清单。';
-    else if (byKey) info = binding && !binding.active ? '此 Key 已不在 CPA 清单中，可移除已有绑定。' : '可多选，同一账号可绑定多个 Key。取消最后一个账号即解除绑定。';
+    else if (binding && !binding.active) info = '此 Key 已不在 CPA 清单中，可移除已有绑定。';
+    else if (provider) info = '上游 Key 仅用于调度，可与登录账号混选。实际可用性由 CPA 按请求判定。更改配置后请刷新并核对绑定。';
+    else if (byKey) info = '可多选，同一账号可绑定多个 Key。取消最后一个账号即解除绑定。';
     setText('routing-accounts-message', info);
-    const accounts = current ? routingAccounts.accounts : [];
-    setText('routing-account-page', current ? '共 ' + (routingAccounts.filter_total ?? routingAccounts.total ?? accounts.length) + ' 个账号 · 当前 ' + ((routingAccounts.offset || 0) + (accounts.length ? 1 : 0)) + '–' + ((routingAccounts.offset || 0) + accounts.length) : '尚未读取');
+    const accounts = current ? page.accounts : [];
+    setText('routing-account-page', current ? '共 ' + (page.filter_total ?? page.total ?? accounts.length) + ' 个账号 · 当前 ' + ((page.offset || 0) + (accounts.length ? 1 : 0)) + '–' + ((page.offset || 0) + accounts.length) : '尚未读取');
     const rows = accounts.map(account => {
-      const chosen = target?.accounts.includes(account.id), node = element('article', 'routing-account');
+      const chosen = target?.accounts.includes(account.id), node = element('article', provider ? 'routing-account routing-provider' : 'routing-account');
       node.dataset.renderKey = 'account:' + account.id; node.dataset.selected = String(!!chosen);
       const checkbox = element('input', 'routing-account-checkbox'); checkbox.type = 'checkbox'; checkbox.checked = !!chosen;
       checkbox.disabled = !target || !routingEditable() || routingAccountsBlocking || !chosen && (account.status !== 'available' || byKey && !binding.active);
@@ -3234,15 +3293,29 @@
         project.accounts = this.checked ? [...new Set([...project.accounts, account.id])] : project.accounts.filter(id => id !== account.id);
         routingProjectChanged();
       };
-      const name = element('div', 'routing-account-identity'); name.append(element('strong', '', account.id), element('small', 'muted', maskedAccount(account.id)));
+      const name = element('div', 'routing-account-identity');
+      if (provider) {
+        const label = account.status === 'missing' ? '已缺失' : account.status === 'disabled' ? '已停用' : '已配置';
+        name.append(element('strong', '', displayAccount(account.id)), element('small', 'muted', 'Codex API Key'));
+        node.append(checkbox, name, element('span', 'provider-mask', account.maskedKey || '—'), element('span', 'provider-number', account.number ? '#' + account.number : '—'), badge(label, account.status === 'available' ? 'neutral' : 'warning'));
+        return node;
+      }
+      name.append(element('strong', '', account.id), element('small', 'muted', maskedAccount(account.id)));
       const state = presentation?.accountView(account, Date.now()) || accountStatus(account);
       node.append(checkbox, name, renderQuota(account.quota, 'five_hour'), renderQuota(account.quota, 'weekly'), badge(state.label, state.kind));
       return node;
     });
-    updateChildren($('routing-account-list'), rows.length ? rows : [element('p', 'field-help', current ? '没有匹配的账号，请调整搜索或状态。' : '连接后读取 Codex 账号清单。')]);
+    const empty = provider && !routingAccounts?.accounts.length ? '请先在 CPA 的「AI 提供商 → Codex」中配置上游 Key。' : '没有匹配的账号，请调整搜索或状态。';
+    updateChildren($('routing-account-list'), rows.length ? rows : [element('p', 'field-help', current ? empty : '连接后读取 Codex 账号清单。')]);
   }
   async function loadRoutingAccounts(reset = false, background = false, move = '') {
     if (!connected || background && routingAccountsLoading) return;
+    const provider = routingProviders();
+    if (provider && background && (routingAccountsError || routingAccounts?.instance_id === views.instance)) return;
+    if (provider && move && routingAccounts) {
+      routingAccounts.offset += move === 'next' ? 12 : -12;
+      renderRoutingAccounts(); return;
+    }
     const current = generation, instance = views.instance, sequence = ++routingAccountsSequence;
     if (routingAccounts?.instance_id !== instance) { reset = true; routingKnownAccounts.clear(); }
     let after = reset ? '' : move === 'next' ? routingAccounts?.next_after || '' : move === 'previous' ? routingAccountsPrevious.at(-1) || '' : routingAccountsCursor;
@@ -3253,6 +3326,13 @@
     if (after) path += '&after=' + encodeURIComponent(after) + '&revision=' + routingAccounts.accounts_revision;
     routingAccountsLoading = true; routingAccountsBlocking = !background; routingAccountsError = ''; renderRoutingAccounts();
     try {
+      if (provider) {
+        const accounts = await api('/codex-api-key', {}, true);
+        if (current !== generation || sequence !== routingAccountsSequence || instance !== views.instance) return;
+        routingAccounts = {instance_id: instance, accounts, ids: new Set(accounts.map(row => row.id)), offset: 0};
+        rememberDisplayIdentities({accounts});
+        return;
+      }
       const data = await api(path);
       if (current !== generation || sequence !== routingAccountsSequence || instance !== views.instance || data.instance_id !== instance) return;
       if (!Array.isArray(data.accounts) || !Number.isSafeInteger(data.accounts_revision) || data.accounts.some(account => typeof account.id !== 'string' || typeof account.status !== 'string')) throw Object.assign(new Error('invalid_response'), {code: 'invalid_response'});
@@ -3265,6 +3345,11 @@
       while (routingKnownAccounts.size > 10000) routingKnownAccounts.delete(routingKnownAccounts.keys().next().value);
     } catch (error) {
       if (current !== generation || sequence !== routingAccountsSequence) return;
+      if (provider) {
+        routingAccounts = null;
+        routingAccountsError = '读取 Codex 提供商失败，请检查 CPA 管理接口后刷新账号。已有选择保留。';
+        return;
+      }
       if (error.code === 'view_changed' && after) return loadRoutingAccounts(true, background);
       routingAccountsError = '读取账号失败：' + message(error.code); throw error;
     } finally { if (current === generation && sequence === routingAccountsSequence) { routingAccountsLoading = false; routingAccountsBlocking = false; renderRoutingProjects(); renderRoutingAccounts(); } }
@@ -3290,9 +3375,19 @@
     $('routing-project-name-' + row.key).focus();
   };
   $('routing-accounts-refresh').onclick = () => loadRoutingAccounts().catch(report);
+  $('routing-account-source').onchange = () => {
+    clearTimeout(routingAccountTimer);
+    routingAccounts = null; routingAccountsPrevious = []; routingAccountsCursor = '';
+    $('routing-account-search').value = ''; $('routing-account-status').value = 'all';
+    return loadRoutingAccounts(true).catch(report);
+  };
   $('routing-account-next').onclick = () => { if (!$('routing-account-next').disabled) return loadRoutingAccounts(false, false, 'next').catch(report); };
   $('routing-account-previous').onclick = () => { if (!$('routing-account-previous').disabled) return loadRoutingAccounts(false, false, 'previous').catch(report); };
   function filterRoutingAccounts() {
+    if (routingProviders()) {
+      if (routingAccounts) routingAccounts.offset = 0;
+      renderRoutingAccounts(); return;
+    }
     clearTimeout(routingAccountTimer); routingAccountsSequence++; routingAccountsLoading = false; routingAccountsBlocking = false;
     const current = generation;
     routingAccountTimer = setTimeout(() => { if (connected && current === generation) void loadRoutingAccounts(true).catch(report); }, 200);
@@ -3578,7 +3673,7 @@
     updateChildren(list, rows.length ? rows : [element('p', 'field-help', empty)]);
   }
   $('scheduling-form').addEventListener('input', event => {
-    if (event.target?.id?.startsWith('reset-') || event.target?.classList.contains('routing-account-checkbox') || ['routing-key-search', 'routing-observed-search', 'routing-account-search', 'routing-account-status', 'routing-project-search'].includes(event.target?.id)) return;
+    if (event.target?.id?.startsWith('reset-') || event.target?.classList.contains('routing-account-checkbox') || ['routing-key-search', 'routing-observed-search', 'routing-account-source', 'routing-account-search', 'routing-account-status', 'routing-project-search'].includes(event.target?.id)) return;
     readRoutingProjectText(); routingEditSequence++;
     schedulingDirty = true; schedulingError = ''; schedulingNotice = ''; clearSchedulingValidation(); renderScheduling();
   });
